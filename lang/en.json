@@ -1,0 +1,17 @@
+{
+  "app_title": "AI Builder - Native Linux IDE",
+  "tab_code": "Code",
+  "tab_preview": "Preview",
+  "tab_console": "Console",
+  "tab_plan": "Plan",
+  "tab_timeline": "Timeline",
+  "btn_split": "Split View",
+  "btn_terminal": "Terminal",
+  "btn_run": "Run",
+  "btn_save_project": "Save Project",
+  "workspace_title": "FILE SYSTEM",
+  "filter_files": "Filter files...",
+  "copy_code": "Copy Code",
+  "chat_placeholder": "Type a request (use @ to mention files)...",
+  "no_file_selected": "No file selected"
+}

@@ -1,0 +1,153 @@
+import os
+import re
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QProgressBar, QScrollArea, QFrame, QCheckBox
+)
+from PyQt6.QtCore import Qt, pyqtSignal
+
+class PlanViewWidget(QWidget):
+    generate_plan_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.current_project_dir = ""
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        header = QWidget()
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(0, 0, 0, 0)
+
+        title_lbl = QLabel("📋 Proje Yol Haritası ve Mimari Plan (plan.md)")
+        title_lbl.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold;")
+        h_layout.addWidget(title_lbl)
+        h_layout.addStretch()
+
+        btn_refresh = QPushButton("🔄 Yenile")
+        btn_refresh.setStyleSheet("background: #27272a; color: #eee; border: 1px solid #333; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
+        btn_refresh.clicked.connect(self.reload_plan)
+        h_layout.addWidget(btn_refresh)
+
+        layout.addWidget(header)
+
+        prog_box = QFrame()
+        prog_box.setStyleSheet("background: #18181b; border: 1px solid #27272a; border-radius: 8px; padding: 10px;")
+        pb_layout = QVBoxLayout(prog_box)
+        pb_layout.setSpacing(6)
+
+        self.lbl_progress_status = QLabel("İlerleme: %0 Tamamlandı")
+        self.lbl_progress_status.setStyleSheet("color: #a1a1aa; font-size: 11px; font-weight: bold;")
+        pb_layout.addWidget(self.lbl_progress_status)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar { background: #27272a; border-radius: 4px; }
+            QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #10b981); border-radius: 4px; }
+        """)
+        pb_layout.addWidget(self.progress_bar)
+
+        layout.addWidget(prog_box)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea { border: 1px solid #27272a; border-radius: 8px; background: #0c0c0e; }")
+
+        self.tasks_container = QWidget()
+        self.tasks_layout = QVBoxLayout(self.tasks_container)
+        self.tasks_layout.setContentsMargins(12, 12, 12, 12)
+        self.tasks_layout.setSpacing(6)
+        self.tasks_layout.addStretch()
+
+        self.scroll.setWidget(self.tasks_container)
+        layout.addWidget(self.scroll, 1)
+
+    def set_project_dir(self, p_dir):
+        self.current_project_dir = p_dir
+        self.reload_plan()
+
+    def reload_plan(self):
+        while self.tasks_layout.count() > 1:
+            item = self.tasks_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not self.current_project_dir or not os.path.exists(self.current_project_dir):
+            return
+
+        plan_path = os.path.join(self.current_project_dir, "plan.md")
+        if not os.path.exists(plan_path):
+            empty_box = QWidget()
+            eb_layout = QVBoxLayout(empty_box)
+            eb_layout.setSpacing(12)
+
+            empty_lbl = QLabel("📌 Bu projede henüz bir plan.md bulunmuyor.\nProjenizin gereksinimlerini ve mimarisini otomatik listelemek için aşağıdaki butonu kullanabilirsiniz.")
+            empty_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.5;")
+            eb_layout.addWidget(empty_lbl)
+
+            btn_make_plan = QPushButton("⚡ AI ile Mimari Yol Haritası ve Plan Oluştur")
+            btn_make_plan.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_make_plan.setStyleSheet("""
+                QPushButton {
+                    background: #2563eb; color: #fff; border-radius: 6px;
+                    padding: 8px 16px; font-size: 12px; font-weight: bold;
+                }
+                QPushButton:hover { background: #1d4ed8; }
+            """)
+            btn_make_plan.clicked.connect(self.generate_plan_requested.emit)
+            eb_layout.addWidget(btn_make_plan, alignment=Qt.AlignmentFlag.AlignLeft)
+
+            self.tasks_layout.insertWidget(0, empty_box)
+            self.progress_bar.setValue(0)
+            self.lbl_progress_status.setText("İlerleme: Plan Bulunamadı")
+            return
+
+        try:
+            with open(plan_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+
+            total_tasks = 0
+            completed_tasks = 0
+
+            for line in lines:
+                line_str = line.strip()
+                if not line_str:
+                    continue
+
+                if line_str.startswith("#"):
+                    level = len(line_str.split()[0])
+                    text = line_str.lstrip("#").strip()
+                    h_card = QLabel(text)
+                    size = 14 if level <= 2 else 12
+                    color = "#38bdf8" if level <= 2 else "#93c5fd"
+                    h_card.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: bold; margin-top: 8px;")
+                    self.tasks_layout.insertWidget(self.tasks_layout.count() - 1, h_card)
+
+                elif line_str.startswith("- ["):
+                    is_done = line_str.startswith("- [x]") or line_str.startswith("- [X]")
+                    task_text = re.sub(r'^- \[[ xX]\]', '', line_str).strip()
+                    total_tasks += 1
+                    if is_done:
+                        completed_tasks += 1
+
+                    cb = QCheckBox(task_text)
+                    cb.setChecked(is_done)
+                    cb.setStyleSheet(f"QCheckBox {{ color: {'#94a3b8' if is_done else '#f1f5f9'}; font-size: 12px; {'text-decoration: line-through;' if is_done else ''} }}")
+                    self.tasks_layout.insertWidget(self.tasks_layout.count() - 1, cb)
+
+            if total_tasks > 0:
+                percent = int((completed_tasks / total_tasks) * 100)
+                self.progress_bar.setValue(percent)
+                self.lbl_progress_status.setText(f"İlerleme: %{percent} Tamamlandı ({completed_tasks}/{total_tasks} Görev)")
+            else:
+                self.progress_bar.setValue(100)
+                self.lbl_progress_status.setText("İlerleme: Tamamlandı")
+
+        except Exception as e:
+            err_lbl = QLabel(f"Plan okunurken hata oluştu: {str(e)}")
+            err_lbl.setStyleSheet("color: #ef4444; font-size: 11px;")
+            self.tasks_layout.insertWidget(0, err_lbl)

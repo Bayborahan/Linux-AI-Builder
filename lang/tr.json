@@ -1,0 +1,17 @@
+{
+  "app_title": "AI Builder - Native Linux IDE",
+  "tab_code": "Kod",
+  "tab_preview": "Önizleme",
+  "tab_console": "Konsol",
+  "tab_plan": "Plan",
+  "tab_timeline": "Geçmiş",
+  "btn_split": "Bölünmüş Görünüm",
+  "btn_terminal": "Terminal",
+  "btn_run": "Çalıştır",
+  "btn_save_project": "Projeyi Kaydet",
+  "workspace_title": "DOSYA SİSTEMİ",
+  "filter_files": "Dosya filtrele...",
+  "copy_code": "Kodu Kopyala",
+  "chat_placeholder": "Bir istek yazın (@ ile dosya etiketleyebilirsiniz)...",
+  "no_file_selected": "Dosya seçilmedi"
+}

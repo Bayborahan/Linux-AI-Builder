@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Dağıtım & Derleme
+dist/
+build/
+*.egg-info/
+*.tar.gz
+*.spec
+CONTEXT.md
