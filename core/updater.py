@@ -1,0 +1,208 @@
+import os
+import sys
+import re
+import shutil
+import tempfile
+import subprocess
+import requests
+from PyQt6.QtCore import QThread, pyqtSignal
+
+GITHUB_OWNER = "Bayborahan"
+GITHUB_REPO = "Linux-AI-Builder"
+LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+
+
+def _get_base_dir():
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def get_current_version():
+    ver_path = os.path.join(_get_base_dir(), "VERSION")
+    if os.path.exists(ver_path):
+        try:
+            with open(ver_path, "r", encoding="utf-8") as f:
+                v = f.read().strip().lstrip("vV")
+                if v:
+                    return v
+        except Exception:
+            pass
+    return "1.0.1"
+
+
+def parse_version(ver_str):
+    nums = re.findall(r'\d+', str(ver_str or "0"))
+    if not nums:
+        return (0, 0, 0)
+    parts = [int(n) for n in nums[:4]]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def detect_preferred_package_format():
+    """Sistemdeki kurulum tipini algılar: 'deb', 'rpm' veya 'tar.gz'."""
+    is_frozen = getattr(sys, "frozen", False)
+    if is_frozen:
+        if shutil.which("dpkg"):
+            try:
+                r = subprocess.run(["dpkg", "-s", "linux-ai-builder"], capture_output=True, timeout=2)
+                if r.returncode == 0:
+                    return "deb"
+            except Exception:
+                pass
+        if shutil.which("rpm"):
+            try:
+                r = subprocess.run(["rpm", "-q", "linux-ai-builder"], capture_output=True, timeout=2)
+                if r.returncode == 0:
+                    return "rpm"
+            except Exception:
+                pass
+
+    if shutil.which("dpkg") and shutil.which("apt-get"):
+        return "deb"
+    if shutil.which("dnf") or shutil.which("zypper") or shutil.which("rpm"):
+        return "rpm"
+    return "tar.gz"
+
+
+class UpdateCheckWorker(QThread):
+    check_finished = pyqtSignal(dict)
+
+    def run(self):
+        current_ver = get_current_version()
+        pkg_fmt = detect_preferred_package_format()
+        result = {
+            "ok": False,
+            "has_update": False,
+            "current_version": current_ver,
+            "latest_version": current_ver,
+            "release_url": RELEASES_PAGE_URL,
+            "release_notes": "",
+            "asset_name": "",
+            "asset_url": "",
+            "pkg_format": pkg_fmt,
+            "error": ""
+        }
+
+        try:
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"Linux-AI-Builder/{current_ver}"
+            }
+            resp = requests.get(LATEST_RELEASE_API, headers=headers, timeout=8)
+            if resp.status_code != 200:
+                result["error"] = f"HTTP {resp.status_code}"
+                self.check_finished.emit(result)
+                return
+
+            data = resp.json()
+            tag = str(data.get("tag_name") or "").strip()
+            latest_ver = tag.lstrip("vV") or current_ver
+
+            result["ok"] = True
+            result["latest_version"] = latest_ver
+            result["release_url"] = data.get("html_url") or RELEASES_PAGE_URL
+            result["release_notes"] = (data.get("body") or "").strip()
+            result["has_update"] = parse_version(latest_ver) > parse_version(current_ver)
+
+            assets = data.get("assets") or []
+            preferred_exts = {
+                "deb": (".deb", ".tar.gz"),
+                "rpm": (".rpm", ".tar.gz"),
+                "tar.gz": (".tar.gz", ".deb", ".rpm")
+            }.get(pkg_fmt, (".tar.gz",))
+
+            for ext in preferred_exts:
+                for asset in assets:
+                    name = str(asset.get("name") or "")
+                    dl_url = str(asset.get("browser_download_url") or "")
+                    if name.lower().endswith(ext) and dl_url:
+                        result["asset_name"] = name
+                        result["asset_url"] = dl_url
+                        result["pkg_format"] = "deb" if ext == ".deb" else ("rpm" if ext == ".rpm" else "tar.gz")
+                        break
+                if result["asset_url"]:
+                    break
+
+        except Exception as e:
+            result["error"] = str(e)
+
+        self.check_finished.emit(result)
+
+
+class UpdateInstallWorker(QThread):
+    progress_changed = pyqtSignal(int)
+    status_changed = pyqtSignal(str)
+    install_finished = pyqtSignal(bool, str, str)  # success, status_code, detail
+
+    def __init__(self, asset_url, asset_name, pkg_format):
+        super().__init__()
+        self.asset_url = asset_url
+        self.asset_name = asset_name
+        self.pkg_format = pkg_format
+
+    def run(self):
+        try:
+            dl_dir = os.path.join(tempfile.gettempdir(), "linux-ai-builder-update")
+            os.makedirs(dl_dir, exist_ok=True)
+            os.chmod(dl_dir, 0o755)
+            target_path = os.path.join(dl_dir, self.asset_name)
+
+            headers = {"User-Agent": f"Linux-AI-Builder/{get_current_version()}"}
+            with requests.get(self.asset_url, headers=headers, stream=True, timeout=(10, 300)) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("content-length", 0))
+                downloaded = 0
+                with open(target_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if total > 0:
+                                pct = min(99, int((downloaded / total) * 100))
+                                self.progress_changed.emit(pct)
+
+            os.chmod(target_path, 0o644)
+            self.progress_changed.emit(100)
+
+            if self.pkg_format == "deb" and shutil.which("pkexec") and shutil.which("apt-get"):
+                self.status_changed.emit("installing")
+                res = subprocess.run(
+                    ["pkexec", "apt-get", "install", "-y", target_path],
+                    capture_output=True, text=True
+                )
+                if res.returncode == 0:
+                    self.install_finished.emit(True, "installed", target_path)
+                elif res.returncode in (126, 127):
+                    self.install_finished.emit(False, "cancelled", target_path)
+                else:
+                    err = (res.stderr or res.stdout or "").strip()[-240:]
+                    self.install_finished.emit(False, "error", err or f"Exit {res.returncode}")
+                return
+
+            if self.pkg_format == "rpm" and shutil.which("pkexec"):
+                self.status_changed.emit("installing")
+                if shutil.which("dnf"):
+                    cmd = ["pkexec", "dnf", "install", "-y", target_path]
+                elif shutil.which("zypper"):
+                    cmd = ["pkexec", "zypper", "--non-interactive", "install", "--allow-unsigned-rpm", target_path]
+                else:
+                    cmd = ["pkexec", "rpm", "-Uvh", target_path]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    self.install_finished.emit(True, "installed", target_path)
+                elif res.returncode in (126, 127):
+                    self.install_finished.emit(False, "cancelled", target_path)
+                else:
+                    err = (res.stderr or res.stdout or "").strip()[-240:]
+                    self.install_finished.emit(False, "error", err or f"Exit {res.returncode}")
+                return
+
+            # .tar.gz veya pkexec olmayan sistemlerde dosyayı indirilmiş olarak bildir
+            self.install_finished.emit(True, "downloaded", target_path)
+
+        except Exception as e:
+            self.install_finished.emit(False, "error", str(e))

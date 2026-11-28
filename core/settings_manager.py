@@ -94,6 +94,7 @@ DEFAULT_SETTINGS = {
     "autostart_enabled": False,
     "tray_icon_enabled": True,
     "minimize_to_tray": False,
+    "auto_check_updates": True,
 
     "font_size_ui": 12,
     "font_size_editor": 11,

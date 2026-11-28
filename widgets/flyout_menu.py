@@ -3,14 +3,15 @@ import subprocess
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QStackedWidget, QComboBox, QSlider, QCheckBox, QLineEdit,
-    QTextEdit, QFrame, QGraphicsDropShadowEffect, QApplication, QScrollArea, QSizePolicy
+    QTextEdit, QFrame, QGraphicsDropShadowEffect, QApplication, QScrollArea, QSizePolicy, QProgressBar, QMessageBox
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QPropertyAnimation, QPoint, QEasingCurve, QEvent, QSize
-from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtCore import Qt, pyqtSignal, QPropertyAnimation, QPoint, QEasingCurve, QEvent, QSize, QUrl
+from PyQt6.QtGui import QColor, QFont, QDesktopServices
 
 from core.i18n import i18n
 from core.settings_manager import settings, ModelScannerWorker
 from core.autostart import is_autostart_enabled, set_autostart
+from core.updater import get_current_version, RELEASES_PAGE_URL, UpdateCheckWorker, UpdateInstallWorker
 from ui.icons import get_svg_icon
 
 PROMPT_TEMPLATES = {
@@ -95,6 +96,7 @@ class FlyoutMenu(QWidget):
     closed = pyqtSignal()
     theme_changed_signal = pyqtSignal()
     tray_settings_changed_signal = pyqtSignal()
+    update_available_signal = pyqtSignal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -221,7 +223,7 @@ class FlyoutMenu(QWidget):
         for title_lbl in (self.lbl_ui_title, self.lbl_models_title, self.lbl_agent_title, self.lbl_ws_title):
             title_lbl.setStyleSheet(f"color: {accent}; font-size: 15px; font-weight: bold; background: transparent; border: none;")
 
-        for sub_lbl in (self.sec_lbl_fonts, self.sec_lbl_system, self.sp_title, self.lbl_tm, self.lbl_ctx_strategy):
+        for sub_lbl in (self.sec_lbl_fonts, self.sec_lbl_system, self.sp_title, self.lbl_tm, self.lbl_ctx_strategy, self.lbl_upd_title):
             sub_lbl.setStyleSheet(f"color: {txt_col}; font-size: 12.5px; background: transparent; border: none;")
 
         self.lbl_tm_desc.setStyleSheet(f"color: {muted_col}; font-size: 10.5px; background: transparent; border: none;")
@@ -231,6 +233,7 @@ class FlyoutMenu(QWidget):
         self.sys_box.setStyleSheet(card_css)
         self.mode_box.setStyleSheet(card_css)
         self.ctx_strategy_box.setStyleSheet(card_css)
+        self.update_box.setStyleSheet(card_css)
 
         self.srv_note.setStyleSheet(f"background: {bg_card}; border: 1px solid {card_border}; border-left: 3px solid #10b981; border-radius: 6px; padding: 8px; color: {txt_col}; font-size: 11px;")
         self.hw_info.setStyleSheet(f"background: {bg_card}; border: 1px solid {card_border}; border-radius: 8px; padding: 12px; color: {txt_col}; font-size: 12px;")
@@ -317,6 +320,12 @@ class FlyoutMenu(QWidget):
         self.lbl_ws_title.setText(i18n.t("flyout_ws_title"))
         self.lbl_ws_dir.setText(i18n.t("flyout_ws_default_dir"))
         self.hw_info.setText(self._detect_linux_hardware_summary())
+        self.lbl_upd_title.setText(f"<b>{i18n.t('flyout_update_title')}</b>")
+        self.btn_check_update.setText(f" {i18n.t('update_btn_check')}")
+        self.btn_open_releases.setText(f" {i18n.t('update_btn_releases')}")
+        self.chk_auto_update.setText(i18n.t("update_chk_auto"))
+        if not self._latest_update_info:
+            self.lbl_upd_status.setText(i18n.t("update_status_idle"))
 
     def _wrap_in_scroll(self, content_widget):
         content_widget.setObjectName("flyoutPage")
@@ -817,8 +826,173 @@ class FlyoutMenu(QWidget):
         self.hw_info.setStyleSheet("background: #18181b; border: 1px solid #2f2f38; border-radius: 8px; padding: 12px; font-size: 12px; line-height: 1.5;")
         layout.addWidget(self.hw_info)
 
+        # Uygulama Güncelleme Kartı (GitHub Releases)
+        self._latest_update_info = None
+        self._update_check_worker = None
+        self._update_install_worker = None
+
+        self.update_box = QFrame()
+        self.update_box.setObjectName("flyoutCardBox")
+        upd_layout = QVBoxLayout(self.update_box)
+        upd_layout.setContentsMargins(12, 10, 12, 10)
+        upd_layout.setSpacing(8)
+
+        upd_top = QHBoxLayout()
+        self.lbl_upd_title = QLabel(f"<b>{i18n.t('flyout_update_title')}</b>")
+        self.lbl_upd_title.setStyleSheet("color: #e2e8f0; font-size: 13px; border: none; background: transparent;")
+        upd_top.addWidget(self.lbl_upd_title)
+        upd_top.addStretch()
+
+        self.lbl_upd_cur_ver = QLabel(f"v{get_current_version()}")
+        self.lbl_upd_cur_ver.setStyleSheet("color: #38bdf8; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 4px; padding: 1px 7px; font-family: monospace; font-size: 10.5px; font-weight: bold;")
+        upd_top.addWidget(self.lbl_upd_cur_ver)
+        upd_layout.addLayout(upd_top)
+
+        self.lbl_upd_status = QLabel(i18n.t("update_status_idle"))
+        self.lbl_upd_status.setWordWrap(True)
+        self.lbl_upd_status.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
+        upd_layout.addWidget(self.lbl_upd_status)
+
+        self.upd_progress = QProgressBar()
+        self.upd_progress.setFixedHeight(7)
+        self.upd_progress.setTextVisible(False)
+        self.upd_progress.setRange(0, 100)
+        self.upd_progress.setStyleSheet("QProgressBar { background: #27272a; border-radius: 3px; border: none; } QProgressBar::chunk { background: #10b981; border-radius: 3px; }")
+        self.upd_progress.hide()
+        upd_layout.addWidget(self.upd_progress)
+
+        upd_btns = QHBoxLayout()
+        upd_btns.setSpacing(8)
+
+        self.btn_check_update = QPushButton(f" {i18n.t('update_btn_check')}")
+        self.btn_check_update.setIcon(get_svg_icon("refresh", color="#ffffff", size=12))
+        self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_update.setFixedHeight(30)
+        self.btn_check_update.setStyleSheet("QPushButton { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: bold; } QPushButton:hover { background: #1d4ed8; }")
+        self.btn_check_update.clicked.connect(lambda: self.check_for_updates(silent=False))
+        upd_btns.addWidget(self.btn_check_update)
+
+        self.btn_install_update = QPushButton(f" {i18n.t('update_btn_install')}")
+        self.btn_install_update.setIcon(get_svg_icon("zip", color="#ffffff", size=12))
+        self.btn_install_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_install_update.setFixedHeight(30)
+        self.btn_install_update.setStyleSheet("QPushButton { background: #10b981; color: #fff; border: none; border-radius: 6px; padding: 0 12px; font-size: 11.5px; font-weight: bold; } QPushButton:hover { background: #059669; }")
+        self.btn_install_update.clicked.connect(self._start_install_update)
+        self.btn_install_update.hide()
+        upd_btns.addWidget(self.btn_install_update)
+
+        self.btn_open_releases = QPushButton(f" {i18n.t('update_btn_releases')}")
+        self.btn_open_releases.setIcon(get_svg_icon("globe", color="#38bdf8", size=12))
+        self.btn_open_releases.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_releases.setFixedHeight(30)
+        self.btn_open_releases.setStyleSheet("QPushButton { background: transparent; color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 6px; padding: 0 10px; font-size: 11px; } QPushButton:hover { background: rgba(56, 189, 248, 0.14); }")
+        self.btn_open_releases.clicked.connect(self._open_releases_page)
+        upd_btns.addWidget(self.btn_open_releases)
+        upd_btns.addStretch()
+        upd_layout.addLayout(upd_btns)
+
+        self.chk_auto_update = QCheckBox(i18n.t("update_chk_auto"))
+        self.chk_auto_update.setChecked(bool(settings.get("auto_check_updates", True)))
+        self.chk_auto_update.toggled.connect(lambda v: settings.set("auto_check_updates", v))
+        upd_layout.addWidget(self.chk_auto_update)
+
+        layout.addWidget(self.update_box)
         layout.addStretch()
         return w
+
+    def _open_releases_page(self):
+        url = (self._latest_update_info or {}).get("release_url") or RELEASES_PAGE_URL
+        QDesktopServices.openUrl(QUrl(url))
+
+    def check_for_updates(self, silent=False):
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            return
+        self._silent_update_check = silent
+        if not silent:
+            self.btn_check_update.setEnabled(False)
+            self.btn_install_update.hide()
+            self.lbl_upd_status.setText(i18n.t("update_status_checking"))
+            self.lbl_upd_status.setStyleSheet("color: #facc15; font-size: 11px; border: none; background: transparent;")
+
+        self._update_check_worker = UpdateCheckWorker()
+        self._update_check_worker.check_finished.connect(self._on_update_check_finished)
+        self._update_check_worker.start()
+
+    def _on_update_check_finished(self, info):
+        self.btn_check_update.setEnabled(True)
+        self._latest_update_info = info
+        silent = getattr(self, "_silent_update_check", False)
+
+        if not info.get("ok"):
+            if not silent:
+                msg = i18n.t("update_status_error").replace("{err}", str(info.get("error", "")))
+                self.lbl_upd_status.setText(msg)
+                self.lbl_upd_status.setStyleSheet("color: #ef4444; font-size: 11px; border: none; background: transparent;")
+            return
+
+        if info.get("has_update"):
+            ver = info.get("latest_version", "")
+            pkg = info.get("asset_name") or info.get("pkg_format", "")
+            msg = i18n.t("update_status_available").replace("{ver}", f"v{ver}").replace("{pkg}", pkg)
+            self.lbl_upd_status.setText(msg)
+            self.lbl_upd_status.setStyleSheet("color: #4ade80; font-size: 11.5px; font-weight: bold; border: none; background: transparent;")
+            if info.get("asset_url"):
+                self.btn_install_update.setText(f" {i18n.t('update_btn_install')} (v{ver})")
+                self.btn_install_update.show()
+            self.update_available_signal.emit(info)
+        else:
+            if not silent:
+                msg = i18n.t("update_status_uptodate").replace("{ver}", f"v{info.get('current_version', '')}")
+                self.lbl_upd_status.setText(msg)
+                self.lbl_upd_status.setStyleSheet("color: #4ade80; font-size: 11px; border: none; background: transparent;")
+
+    def _start_install_update(self):
+        info = self._latest_update_info or {}
+        asset_url = info.get("asset_url")
+        asset_name = info.get("asset_name")
+        pkg_fmt = info.get("pkg_format", "tar.gz")
+        if not asset_url or not asset_name:
+            self._open_releases_page()
+            return
+
+        self.btn_check_update.setEnabled(False)
+        self.btn_install_update.setEnabled(False)
+        self.upd_progress.setValue(0)
+        self.upd_progress.show()
+        self.lbl_upd_status.setText(i18n.t("update_status_downloading").replace("{file}", asset_name))
+        self.lbl_upd_status.setStyleSheet("color: #38bdf8; font-size: 11px; border: none; background: transparent;")
+
+        self._update_install_worker = UpdateInstallWorker(asset_url, asset_name, pkg_fmt)
+        self._update_install_worker.progress_changed.connect(self.upd_progress.setValue)
+        self._update_install_worker.status_changed.connect(self._on_install_stage_changed)
+        self._update_install_worker.install_finished.connect(self._on_install_finished)
+        self._update_install_worker.start()
+
+    def _on_install_stage_changed(self, st):
+        if st == "installing":
+            self.lbl_upd_status.setText(i18n.t("update_status_installing"))
+            self.lbl_upd_status.setStyleSheet("color: #facc15; font-size: 11px; font-weight: bold; border: none; background: transparent;")
+
+    def _on_install_finished(self, ok, status_code, detail):
+        self.btn_check_update.setEnabled(True)
+        self.btn_install_update.setEnabled(True)
+        self.upd_progress.hide()
+
+        if ok and status_code == "installed":
+            self.lbl_upd_status.setText(i18n.t("update_status_done"))
+            self.lbl_upd_status.setStyleSheet("color: #4ade80; font-size: 11.5px; font-weight: bold; border: none; background: transparent;")
+            self.btn_install_update.hide()
+            QMessageBox.information(self, i18n.t("flyout_update_title"), i18n.t("update_restart_msg"))
+        elif ok and status_code == "downloaded":
+            self.lbl_upd_status.setText(i18n.t("update_status_downloaded").replace("{path}", detail))
+            self.lbl_upd_status.setStyleSheet("color: #4ade80; font-size: 11px; border: none; background: transparent;")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(detail)))
+        elif status_code == "cancelled":
+            self.lbl_upd_status.setText(i18n.t("update_status_cancelled"))
+            self.lbl_upd_status.setStyleSheet("color: #facc15; font-size: 11px; border: none; background: transparent;")
+        else:
+            self.lbl_upd_status.setText(i18n.t("update_status_error").replace("{err}", detail))
+            self.lbl_upd_status.setStyleSheet("color: #ef4444; font-size: 11px; border: none; background: transparent;")
 
     def _on_provider_changed(self, idx):
         providers = ["ollama", "lm_studio", "vllm", "llamacpp"]

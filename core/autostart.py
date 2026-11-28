@@ -90,9 +90,18 @@ def set_autostart(enabled: bool):
         return False
 
 
+SYSTEM_LAUNCHER_FILE = f"/usr/share/applications/{APP_DESKTOP_ID}.desktop"
+
+
 def sync_desktop_launcher():
     """Linux uygulama menüsündeki başlatıcıyı ve simgesini yeni SVG baykuş logosuyla eşitler."""
     try:
+        # .deb/.rpm paketi kuruluysa sistem başlatıcısı geçerlidir; eski yerel kopyayı temizle
+        if getattr(sys, "frozen", False) and os.path.exists(SYSTEM_LAUNCHER_FILE):
+            if os.path.exists(LAUNCHER_FILE):
+                os.remove(LAUNCHER_FILE)
+            return True
+
         os.makedirs(APPLICATIONS_DIR, exist_ok=True)
         with open(LAUNCHER_FILE, "w", encoding="utf-8") as f:
             f.write(_build_desktop_content(is_autostart=False))

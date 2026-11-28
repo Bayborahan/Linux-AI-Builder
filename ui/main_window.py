@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
     QLabel, QPushButton, QFrame, QApplication, QSystemTrayIcon, QMenu
 )
 from PyQt6.QtGui import QKeySequence, QShortcut, QAction
-from PyQt6.QtCore import Qt, QPoint, QSize
+from PyQt6.QtCore import Qt, QPoint, QSize, QTimer
 
 from core.i18n import i18n
 from core.settings_manager import settings
@@ -68,6 +68,9 @@ class MainWindow(QMainWindow):
         self.flyout_menu.hide()
         self.flyout_menu.theme_changed_signal.connect(self.apply_theme_and_fonts)
         self.flyout_menu.tray_settings_changed_signal.connect(self.apply_tray_settings)
+        self.flyout_menu.update_available_signal.connect(self._on_update_available)
+        if settings.get("auto_check_updates", True):
+            QTimer.singleShot(4000, lambda: self.flyout_menu.check_for_updates(silent=True))
 
         self.quick_open_dlg = QuickOpenDialog(self)
         self.quick_open_dlg.file_selected.connect(self.workspace.editor_tabs.open_file)
@@ -99,6 +102,10 @@ class MainWindow(QMainWindow):
         self.act_tray_settings = QAction(i18n.t("tooltip_settings"), self)
         self.act_tray_settings.triggered.connect(self._open_settings_from_tray)
         self.tray_menu.addAction(self.act_tray_settings)
+
+        self.act_tray_update = QAction(i18n.t("update_btn_check"), self)
+        self.act_tray_update.triggered.connect(self._open_updates_from_anywhere)
+        self.tray_menu.addAction(self.act_tray_update)
 
         self.tray_menu.addSeparator()
 
@@ -137,6 +144,24 @@ class MainWindow(QMainWindow):
         self.activateWindow()
         if not self.flyout_menu.isVisible():
             self._toggle_flyout_menu()
+
+    def _on_update_available(self, info):
+        ver = info.get("latest_version", "")
+        if ver:
+            self.btn_update_badge.setText(f"⬆ v{ver}")
+            self.btn_update_badge.setToolTip(i18n.t("update_badge_tooltip").replace("{ver}", f"v{ver}"))
+            self.btn_update_badge.show()
+
+    def _open_updates_from_anywhere(self):
+        if not self.isVisible() or self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if not self.flyout_menu.isVisible():
+            self._toggle_flyout_menu()
+        self.flyout_menu._on_category_hover(3)
+        if not getattr(self.flyout_menu, "_latest_update_info", None):
+            self.flyout_menu.check_for_updates(silent=False)
 
     def _quit_application(self):
         self._force_quit = True
@@ -249,6 +274,7 @@ class MainWindow(QMainWindow):
             self.tray_icon.setToolTip(i18n.t("app_title"))
             self.act_tray_toggle.setText(i18n.t("tray_toggle_window"))
             self.act_tray_settings.setText(i18n.t("tooltip_settings"))
+            self.act_tray_update.setText(i18n.t("update_btn_check"))
             self.act_tray_quit.setText(i18n.t("tray_quit"))
 
     def apply_theme_and_fonts(self):
@@ -363,6 +389,24 @@ class MainWindow(QMainWindow):
         self.btn_save.setIconSize(QSize(15, 15))
         self.btn_save.clicked.connect(self._on_save_project_clicked)
         layout.addWidget(self.btn_save)
+
+        self.btn_update_badge = QPushButton()
+        self.btn_update_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update_badge.setStyleSheet("""
+            QPushButton {
+                background: rgba(16, 185, 129, 0.18);
+                color: #4ade80;
+                border: 1px solid #10b981;
+                border-radius: 6px;
+                padding: 4px 10px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background: #10b981; color: #ffffff; }
+        """)
+        self.btn_update_badge.clicked.connect(self._open_updates_from_anywhere)
+        self.btn_update_badge.hide()
+        layout.addWidget(self.btn_update_badge)
 
         self.ram_hud = QLabel("RAM: --/--GB (--%)")
         self.ram_hud.setObjectName("ramBadge")

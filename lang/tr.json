@@ -313,5 +313,22 @@
   "chat_new_project_ready": "✨ Yeni proje için hazır",
   "server_health_online": "● Lokal LLM Sunucusu Çevrimiçi\n{ep} ({count} model)",
   "server_health_offline": "● Lokal LLM Sunucusu Çevrimdışı\n{ep} — Bağlantı kurulamadı",
-  "server_health_checking": "● Sunucu bağlantısı kontrol ediliyor..."
+  "server_health_checking": "● Sunucu bağlantısı kontrol ediliyor...",
+  "flyout_update_title": "Uygulama Güncellemeleri (GitHub Releases)",
+  "update_status_idle": "Yeni sürümleri kontrol etmek için aşağıdaki butonu kullanın.",
+  "update_status_checking": "GitHub Releases üzerinden son sürüm kontrol ediliyor...",
+  "update_status_uptodate": "✓ Uygulamanız güncel ({ver}).",
+  "update_status_available": "🎉 Yeni sürüm mevcut: {ver} ({pkg})",
+  "update_status_downloading": "İndiriliyor: {file}...",
+  "update_status_installing": "Paket kuruluyor (sistem şifre onayı bekleniyor)...",
+  "update_status_done": "✓ Güncelleme başarıyla kuruldu! Yeni sürümü kullanmak için uygulamayı yeniden başlatın.",
+  "update_status_downloaded": "✓ Güncelleme paketi indirildi: {path}",
+  "update_status_cancelled": "Güncelleme yetkilendirmesi iptal edildi.",
+  "update_status_error": "Güncelleme hatası: {err}",
+  "update_btn_check": "Güncellemeleri Kontrol Et",
+  "update_btn_install": "İndir ve Güncelle",
+  "update_btn_releases": "GitHub Releases",
+  "update_chk_auto": "Başlangıçta güncellemeleri otomatik kontrol et",
+  "update_badge_tooltip": "Yeni sürüm mevcut ({ver}) — Güncellemek için tıklayın",
+  "update_restart_msg": "Linux AI Builder başarıyla güncellendi!\nYeni sürümün devreye girmesi için lütfen uygulamayı kapatıp tekrar açın."
 }
