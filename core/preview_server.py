@@ -5,11 +5,7 @@ import subprocess
 import shutil
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-# =========================================================================
-# EVRENSEL VE GÜVENLİ PHP ROUTER (phpBB, Laravel, WordPress & Düz Scriptler)
-# =========================================================================
 PHP_ROUTER_SCRIPT = """<?php
-// Hataları ekrana bas (HTTP 500 yerine neyin eksik olduğunu gösterir)
 ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
@@ -18,23 +14,19 @@ $root = $_SERVER['DOCUMENT_ROOT'] ?? __DIR__;
 $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $path = realpath($root . $uri);
 
-// 1. Fiziksel dosya varsa (CSS, JS, resimler veya doğrudan çağrılan .php) yerel sunucuya bırak
 if ($uri !== '/' && $path && file_exists($path) && !is_dir($path)) {
     return false;
 }
 
-// 2. Kök dizin veya klasör açılıyorsa; index.php veya index.html varsa PHP'nin doğal motoruna bırak
 if (file_exists($root . '/index.php') || file_exists($root . '/index.html')) {
     return false;
 }
 
-// 3. phpBB3 Kurulum Kalkanı (index.php yoksa veya doğrudan install hedefleniyorsa)
 if (file_exists($root . '/install/app.php')) {
     header('Location: /install/app.php');
     exit;
 }
 
-// 4. Modern Frameworkler (Laravel / Symfony public/index.php)
 if (file_exists($root . '/public/index.php')) {
     $_SERVER['SCRIPT_FILENAME'] = $root . '/public/index.php';
     require $root . '/public/index.php';
@@ -42,6 +34,82 @@ if (file_exists($root . '/public/index.php')) {
 }
 
 return false;
+"""
+
+DARK_404_TEMPLATE = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>404 - Sayfa Bulunamadı</title>
+    <style>
+        body {
+            background-color: #0c0c0e;
+            color: #f1f5f9;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            text-align: center;
+        }
+        .box {
+            background: #18181b;
+            border: 1px solid #27272a;
+            border-top: 3px solid #ef4444;
+            padding: 40px 30px;
+            border-radius: 12px;
+            max-width: 440px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+        }
+        h1 {
+            font-size: 52px;
+            margin: 0 0 10px;
+            color: #ef4444;
+            font-weight: 800;
+            letter-spacing: -1px;
+        }
+        h2 {
+            font-size: 17px;
+            margin: 0 0 12px;
+            color: #e2e8f0;
+            font-weight: 600;
+        }
+        p {
+            font-size: 12px;
+            color: #94a3b8;
+            line-height: 1.6;
+            margin: 0 0 24px;
+        }
+        .btn-home {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: #2563eb;
+            color: #ffffff !important;
+            text-decoration: none;
+            padding: 9px 18px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            font-weight: 600;
+            transition: all 0.15s ease;
+        }
+        .btn-home:hover {
+            background: #1d4ed8;
+            transform: translateY(-1px);
+        }
+    </style>
+</head>
+<body>
+    <div class="box">
+        <h1>404</h1>
+        <h2>Hedef Sayfa Bulunamadı</h2>
+        <p>Tıkladığınız bağlantı projenizde henüz oluşturulmamış bir dosyaya işaret ediyor veya dosya yolu hatalı.</p>
+        <a href="/" class="btn-home">🏠 Proje Anasayfasına Dön</a>
+    </div>
+</body>
+</html>
 """
 
 class CORSRequestHandler(SimpleHTTPRequestHandler):
@@ -55,6 +123,15 @@ class CORSRequestHandler(SimpleHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(200)
         self.end_headers()
+
+    def send_error(self, code, message=None, explain=None):
+        if code == 404:
+            self.send_response(404, "Not Found")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(DARK_404_TEMPLATE.encode("utf-8"))
+            return
+        super().send_error(code, message, explain)
 
     def log_message(self, format, *args):
         pass
@@ -95,9 +172,6 @@ class LivePreviewServer:
         self.project_dir = target_dir
         self.current_mode = mode
 
-        # =====================================================================
-        # PHP MODU
-        # =====================================================================
         if mode == "php":
             if shutil.which("php"):
                 try:
@@ -105,21 +179,16 @@ class LivePreviewServer:
                     with open(router_path, "w", encoding="utf-8") as rf:
                         rf.write(PHP_ROUTER_SCRIPT)
 
-                    # Hataları gizlemeden terminale aktar
                     self.php_process = subprocess.Popen(
                         ["php", "-S", f"127.0.0.1:{self.port}", "-t", self.project_dir, router_path]
                     )
                     self.is_running = True
-                    print(f"🐘 [PHP Sunucusu Aktif] http://127.0.0.1:{self.port} (Dizin: {self.project_dir})")
                     return f"http://127.0.0.1:{self.port}"
                 except Exception as e:
                     print("PHP başlatılamadı:", e)
             else:
                 print("⚠️ Sistemde 'php' bulunamadı.")
 
-        # =====================================================================
-        # STATİK / REACT MODU
-        # =====================================================================
         server_instance = self
 
         class BoundHandler(CORSRequestHandler):

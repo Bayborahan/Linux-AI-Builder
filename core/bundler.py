@@ -2,16 +2,91 @@ import os
 import json
 import re
 
-CONSOLE_INJECTOR = """
+DEEP_TELEMETRY_INJECTOR = """
 <script>
 (function() {
+    // 1. Standart JS Çalışma Zamanı Hataları & Asenkron Çökmeler
     window.onerror = function(msg, url, line, col, err) {
-        console.error("Önizleme Hatası: " + msg + " (Satır: " + line + ")");
+        var cleanUrl = url ? url.split('/').pop() : 'inline';
+        console.error("[JS_RUNTIME] " + msg + " (" + cleanUrl + ":" + line + ")");
         return false;
     };
     window.onunhandledrejection = function(e) {
-        console.error("Asenkron Hata: " + (e.reason ? (e.reason.stack || e.reason) : e));
+        var reason = e.reason ? (e.reason.stack || e.reason.message || e.reason) : e;
+        console.error("[ASYNC_REJECT] " + reason);
     };
+
+    // 2. 404 Kaynak Avcısı (Bozuk resimler, scriptler, css ve fontlar)
+    window.addEventListener('error', function(e) {
+        var t = e.target;
+        if (t && (t.tagName === 'IMG' || t.tagName === 'SCRIPT' || t.tagName === 'LINK' || t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+            var src = t.src || t.href;
+            if (src && !src.startsWith('data:')) {
+                console.error("[RESOURCE_404] Kaynak yüklenemedi / bulunamadı (" + t.tagName + "): " + src);
+            }
+        }
+    }, true);
+
+    // 3. Ağ & API İstek Tuzağı (Fetch ve XHR Interceptor)
+    var origFetch = window.fetch;
+    if (origFetch) {
+        window.fetch = function() {
+            var reqUrl = arguments[0];
+            return origFetch.apply(this, arguments).then(function(res) {
+                if (!res.ok) {
+                    console.warn("[NETWORK_ERROR] Fetch HTTP " + res.status + " (" + res.statusText + "): " + (res.url || reqUrl));
+                }
+                return res;
+            }).catch(function(err) {
+                console.error("[NETWORK_ERROR] Ağ isteği başarısız: " + (err.message || err));
+                throw err;
+            });
+        };
+    }
+
+    // 4. Kullanıcı Deneyimi & UI Anomalileri Denetimi (Layout & DOM Audit)
+    function auditUIAnomalies() {
+        try {
+            // a) İstenmeyen Yatay Taşma (Sayfa genişliğini bozan CSS hataları)
+            var docW = document.documentElement.scrollWidth;
+            var winW = window.innerWidth;
+            if (docW > winW + 8) {
+                console.warn("[UI_OVERFLOW] İstenmeyen yatay kaydırma çubuğu oluştu (" + docW + "px > " + winW + "px). Arayüz elemanlarından biri ekrandan taşıyor.");
+            }
+
+            // b) Boş / Erişilemeyen Butonlar
+            var buttons = document.querySelectorAll('button, a.btn');
+            buttons.forEach(function(b) {
+                if (!b.innerText.trim() && !b.querySelector('svg, img, i') && !b.getAttribute('aria-label') && !b.title) {
+                    console.warn("[UI_ANOMALY] İçi boş veya metinsiz buton: " + (b.outerHTML.substring(0, 100)));
+                }
+            });
+
+            // c) src özniteliği boş kalmış <img> etiketleri
+            var imgs = document.querySelectorAll('img');
+            imgs.forEach(function(img) {
+                var s = img.getAttribute('src');
+                if (s === '' || s === '#') {
+                    console.warn("[UI_ANOMALY] Görsel 'src' özniteliği boş bırakılmış: " + (img.outerHTML.substring(0, 100)));
+                }
+            });
+        } catch(e) {}
+    }
+
+    window.addEventListener('load', function() {
+        setTimeout(auditUIAnomalies, 500);
+    });
+
+    var mutationTimer = null;
+    var observer = new MutationObserver(function() {
+        if (mutationTimer) clearTimeout(mutationTimer);
+        mutationTimer = setTimeout(auditUIAnomalies, 800);
+    });
+    document.addEventListener('DOMContentLoaded', function() {
+        if (document.body) {
+            observer.observe(document.body, { childList: true, subtree: true });
+        }
+    });
 })();
 </script>
 """
@@ -19,7 +94,6 @@ CONSOLE_INJECTOR = """
 class PreviewBundler:
     @staticmethod
     def detect_project_type(project_dir):
-        """Proje türünü tespit eder: 'php', 'react', 'vanilla', 'empty'"""
         if not os.path.exists(project_dir):
             return "empty"
 
@@ -30,15 +104,12 @@ class PreviewBundler:
             for f in f_names:
                 files.append(f.lower())
 
-        # 1. PHP Projesi Kontrolü
         if any(f.endswith(".php") for f in files):
             return "php"
 
-        # 2. React / TSX / JSX Projesi Kontrolü
         if any(f.endswith((".tsx", ".jsx")) for f in files):
             return "react"
 
-        # Dosya içeriklerinde React / Three.js import kontrolü
         for root, _, f_names in os.walk(project_dir):
             for f in f_names:
                 if f.endswith((".js", ".ts")):
@@ -50,7 +121,6 @@ class PreviewBundler:
                     except Exception:
                         pass
 
-        # 3. Vanilla Web Kontrolü (index.html var mı?)
         if "index.html" in files or any(f.endswith(".html") for f in files):
             return "vanilla"
 
@@ -60,16 +130,9 @@ class PreviewBundler:
     def bundle_workspace(project_dir):
         proj_type = PreviewBundler.detect_project_type(project_dir)
 
-        # =====================================================================
-        # 1. PHP PROJESİ
-        # =====================================================================
         if proj_type == "php":
-            # PHP sayfaları harici dinamik PHP CLI sunucusu tarafından işlenecek
             return "__PHP_MODE__"
 
-        # =====================================================================
-        # 2. VANILLA WEB PROJESİ (HTML + CSS + JS)
-        # =====================================================================
         if proj_type == "vanilla":
             index_path = os.path.join(project_dir, "index.html")
             if os.path.exists(index_path):
@@ -77,22 +140,17 @@ class PreviewBundler:
                     with open(index_path, "r", encoding="utf-8", errors="replace") as f:
                         html_content = f.read()
 
-                    # Tailwind yoksa ve class kullanılmışsa cdn ekle
                     if "cdn.tailwindcss.com" not in html_content and "@tailwindcss" not in html_content:
                         tailwind_tag = '<script src="https://cdn.tailwindcss.com"></script>\n'
                     else:
                         tailwind_tag = ""
 
-                    # Konsol köprüsünü enjekte et
                     if "</head>" in html_content:
-                        return html_content.replace("</head>", f"{tailwind_tag}{CONSOLE_INJECTOR}</head>")
-                    return f"{tailwind_tag}{CONSOLE_INJECTOR}\n{html_content}"
+                        return html_content.replace("</head>", f"{tailwind_tag}{DEEP_TELEMETRY_INJECTOR}</head>")
+                    return f"{tailwind_tag}{DEEP_TELEMETRY_INJECTOR}\n{html_content}"
                 except Exception as e:
                     return f"<h3>index.html okunamadı: {str(e)}</h3>"
 
-        # =====================================================================
-        # 3. REACT / TSX / THREE.JS PROJESİ (Sanal Modül Bundler)
-        # =====================================================================
         raw_files = []
         code_files = []
         json_files = []
@@ -182,6 +240,7 @@ class PreviewBundler:
     <script type="importmap">
 {import_map_literal}
     </script>
+    {DEEP_TELEMETRY_INJECTOR}
 </head>
 <body>
     <div id="root"></div>
@@ -192,11 +251,6 @@ class PreviewBundler:
     window.__env = {{}};
     window.__codeFiles = {safe_code_files};
     window.__jsonFiles = {safe_json_files};
-
-    window.onerror = function(msg, url, line, col, err) {{
-        console.error("Önizleme Hatası: " + msg + " (Satır: " + line + ")");
-        return false;
-    }};
 
     window.require = function(path, currentPath) {{
         if (path.endsWith('.css')) return {{}};

@@ -1,125 +1,366 @@
 import os
 import time
+import re
+import json
+import threading
 from PyQt6.QtCore import pyqtSignal, QThread
 from core.settings_manager import settings
+from core.i18n import i18n
 from core.tools import ToolRegistry
 from core.llm_client import LLMClient
 from core.code_parser import HybridCodeParser
+from core.diagnostics import ProjectDiagnosticsEngine
+
 
 class AutonomousAgentWorker(QThread):
     chunk_received = pyqtSignal(str)
+    turn_text_updated = pyqtSignal(int, str)
     thought_received = pyqtSignal(str)
     thought_finished = pyqtSignal()
     stats_updated = pyqtSignal(int, float)
-    file_creation_started = pyqtSignal(str)          # Dosya ağacında İLK SANİYEDE açılacak dosya
-    action_started = pyqtSignal(str, str, str)       # tool_name, human_title, target_file
-    action_finished = pyqtSignal(bool, str)         # success, result_message
-    file_modified_signal = pyqtSignal(str)          # rel_path
-    live_code_stream_signal = pyqtSignal(str, str)  # rel_path, partial_code (Canlı Editör Akışı)
+    context_usage_updated = pyqtSignal(int, int)
+    status_changed = pyqtSignal(str)
+    stage_updated = pyqtSignal(str, str, str, str, str, str)
+
+    project_dir_changed_signal = pyqtSignal(str, str)
+    file_creation_started = pyqtSignal(str)
+    live_code_stream_signal = pyqtSignal(str, str)
+    live_edit_started_signal = pyqtSignal(str, str)
+    live_edit_stream_signal = pyqtSignal(str, str, object)
+    file_modified_signal = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
     agent_finished = pyqtSignal()
 
-    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None):
+    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None, active_editor_file=""):
         super().__init__()
         self.prompt = prompt
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.terminal_callback = terminal_callback
         self.attachments = attachments or []
         self.history_messages = history_messages or []
-        self.registry = ToolRegistry(workspace_dir=self.workspace_dir, terminal_callback=terminal_callback)
+        self.active_editor_file = os.path.abspath(active_editor_file) if active_editor_file else ""
+        self.registry = ToolRegistry(
+            workspace_dir=self.workspace_dir,
+            terminal_callback=terminal_callback,
+            workspace_changed_callback=self._on_workspace_dir_changed
+        )
         self.is_aborted = False
+
+    def _on_workspace_dir_changed(self, old_dir, new_dir):
+        self.workspace_dir = os.path.abspath(new_dir)
+        self.project_dir_changed_signal.emit(old_dir, self.workspace_dir)
+        # Arayüz iş parçacığının yeni klasöre geçişi tamamlaması için kısa senkronizasyon beklemesi
+        time.sleep(0.12)
 
     def abort(self):
         self.is_aborted = True
 
-    def _collect_ide_telemetry(self):
-        """Modelin o an ekranda ne olduğunu tam olarak bilmesini sağlayan telemetri."""
-        main_win = QApplication.activeWindow()
-        workspace = getattr(main_win, "workspace", None) if main_win else None
-        if not workspace:
-            return ""
-        active_file = os.path.basename(workspace.editor_tabs.current_active_path or "")
-        open_tabs = [os.path.basename(p) for p in workspace.editor_tabs.open_files.keys()]
-        cursor_line = workspace.editor_tabs.editor.getCursorPosition()[0] + 1 if active_file else 0
-        return f"""
-[LIVE IDE RUNTIME TELEMETRY]
-- Currently Active File in User View: "{active_file}" (Cursor Line: {cursor_line})
-- Open Editor Tabs: {open_tabs}
-- Live Preview Status: {"Active (Split View)" if workspace.is_split_view else "Available in Preview Tab"}
-- Workspace Health: {workspace.total_errors} runtime console errors
-"""
-
     def _collect_workspace_context(self):
         if not self.workspace_dir or not os.path.exists(self.workspace_dir):
-            return ""
+            return "", [], 0
 
         file_tree = []
         code_snippets = []
-        ignored_dirs = {".git", "venv", ".venv", "node_modules", "__pycache__", ".snapshots", "dist", "build"}
-        valid_extensions = {".html", ".css", ".js", ".jsx", ".ts", ".tsx", ".py", ".php", ".json", ".md", ".c", ".cpp", ".h", ".rs", ".go"}
+        loaded_names = []
+        total_chars = 0
+        active_file_snippet = ""
+
+        ignored_dirs = {
+            ".git", "venv", ".venv", "env", "node_modules", "__pycache__",
+            ".snapshots", "dist", "build", "target", ".idea", ".vscode"
+        }
+        ignored_extensions = {
+            ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
+            ".mp3", ".wav", ".ogg", ".mp4", ".zip", ".tar", ".gz",
+            ".exe", ".bin", ".so", ".dll", ".pyc", ".pyo", ".ttf", ".woff", ".woff2"
+        }
 
         for root, dirs, files in os.walk(self.workspace_dir):
             dirs[:] = [d for d in dirs if d not in ignored_dirs]
-            for f in files:
+            for f in sorted(files):
                 full_path = os.path.join(root, f)
                 rel_path = os.path.relpath(full_path, self.workspace_dir)
                 size_bytes = os.path.getsize(full_path)
                 file_tree.append(f"- {rel_path} ({size_bytes} bytes)")
 
                 _, ext = os.path.splitext(f)
-                # Token tasarrufu: Sadece 15KB altındaki geçerli kod dosyalarını bağlama ver
-                if ext.lower() in valid_extensions and 0 < size_bytes < 15000:
+                if ext.lower() not in ignored_extensions and size_bytes > 0:
                     try:
                         with open(full_path, "r", encoding="utf-8", errors="replace") as content_file:
-                            content = content_file.read()
-                            code_snippets.append(f"### DOSYA: {rel_path} ###\n```{ext.lstrip('.')}\n{content}\n```")
+                            raw_content = content_file.read()
+                            total_chars += len(raw_content)
+                            loaded_names.append(rel_path)
+                            numbered = "\n".join([f"{i+1} | {line}" for i, line in enumerate(raw_content.splitlines())])
+                            snippet = f"--- FILE: {rel_path} ({size_bytes} bytes) ---\n```{ext.lstrip('.')}\n{numbered}\n```"
+
+                            if self.active_editor_file and os.path.abspath(full_path) == self.active_editor_file:
+                                active_file_snippet = f"\n[🔥 USER'S CURRENTLY ACTIVE FILE IN EDITOR: {rel_path}]\n{snippet}\n"
+                            else:
+                                code_snippets.append(snippet)
                     except Exception:
                         pass
 
         proj_name = os.path.basename(self.workspace_dir)
-        tree_text = "\n".join(file_tree) if file_tree else "(Dizin henüz boş - İlk dosyayı create_file ile oluşturacaksın)"
-        snippets_text = "\n\n".join(code_snippets) if code_snippets else "(Henüz kod dosyası yok)"
+        tree_text = "\n".join(file_tree) if file_tree else "(Directory is empty)"
+        all_snippets = (active_file_snippet + "\n" + "\n\n".join(code_snippets)).strip()
+        has_plan = any(n.lower() == "plan.md" for n in loaded_names)
+        proj_lower = proj_name.lower()
+        needs_init_folder = any(proj_lower.startswith(p) for p in ("workspace-pending", "merhaba-", "selam-", "bana-", "new-project"))
 
-        return f"""
+        init_folder_directive = (
+            "\n[MANDATORY STEP 0 — INITIALIZE PROJECT FOLDER NAME!]:\n"
+            f"The current directory name (`{proj_name}`) is a temporary placeholder! "
+            "Your VERY FIRST tool call MUST be `initialize_project(project_name=\"<meaningful-kebab-case-name>\", project_type=\"...\")` "
+            "to give this project a logical folder name matching its topic, followed immediately by `create_file(file_path=\"plan.md\", ...)`!\n"
+            if needs_init_folder else ""
+        )
 
-### AKTİF AÇIK PROJE BİLGİSİ ###
-- Proje Adı: {proj_name}
-- Proje Kök Dizini: {self.workspace_dir}
+        plan_directive = (
+            "[MANDATORY FIRST ACTION — CREATE plan.md FIRST!]:\n"
+            "This project does NOT have a `plan.md` file yet! Your VERY FIRST tool call (after `initialize_project` if needed) MUST be "
+            "`create_file(file_path=\"plan.md\", content=\"# Project Architecture & Roadmap\\n\\n- [ ] ...\")`. "
+            "Immediately after creating `plan.md`, continue invoking `create_file` to build all project source files!"
+            if not has_plan else
+            "[ROADMAP SYNC DIRECTIVE]:\n"
+            "`plan.md` exists in the workspace. Adhere to its architecture and update `- [ ]` tasks to `- [x]` via `edit_file` as you complete them."
+        )
 
-[MEVCUT DOSYA AĞACI]:
+        context_text = f"""
+### ACTIVE PROJECT FULL CODEBASE & FILES ###
+- Project Name: {proj_name}
+- Root Directory: {self.workspace_dir}
+- Loaded Files Count: {len(loaded_names)}
+- Total Code Volume: {total_chars} chars (~{int(total_chars / 3.8)} tokens)
+
+[COMPLETE FILE TREE]:
 {tree_text}
 
-[PROJE DOSYALARININ MEVCUT KOD İÇERİKLERİ]:
-{snippets_text}
+[COMPLETE SOURCE CODE CONTENTS (WITH LINE NUMBERS)]:
+{all_snippets}
+{init_folder_directive}
+{plan_directive}
+
+[ARCHITECTURAL EXECUTION DIRECTIVE]:
+All project files are already loaded above. Do NOT waste turns saying you will read a file that is already shown above.
+- Call `create_file` to create new files. Always output `"file_path"` FIRST, then `"content"`.
+- Call `edit_file` to surgically update existing files. Always output `"file_path"` FIRST, then `"search_string"`, then `"replace_string"`.
+- Proactively call `download_google_font`, `search_and_download_image`, `search_and_download_sound`, and `add_cdn_library` whenever external fonts, images, sounds, or libraries are needed!
 """
+        return context_text, loaded_names, total_chars
 
     def _format_action_title(self, tool_name, args):
-        fpath = args.get("file_path") or args.get("target_path") or ""
+        fpath = (
+            args.get("file_path")
+            or args.get("save_path")
+            or args.get("target_path")
+            or args.get("old_path")
+            or args.get("source_path")
+            or ""
+        )
         fname = os.path.basename(fpath) if fpath else ""
-        if tool_name == "create_file":
-            return f"✍️ `{fname}` dosyası yazılıyor...", fpath
-        elif tool_name == "edit_file":
-            return f"⚡ `{fname}` kodu düzenleniyor...", fpath
-        elif tool_name == "read_file":
-            return f"📖 `{fname}` okunuyor...", fpath
-        elif tool_name == "execute_command":
-            return f"⚡ Komut: `{args.get('command', '')[:50]}`", ""
-        return f"🛠️ {tool_name} çalışıyor...", fpath
 
-    def _is_premature_announcement(self, text, files_created_count):
-        if files_created_count > 0:
-            return False
-        lower = text.lower()
-        intent_keywords = [
-            "oluşturuyorum", "yazıyorum", "başlıyorum", "hazırlıyorum",
-            "oluşturalım", "ekliyorum", "i will create", "let's create",
-            "index.html", "main.py", "styles.css", "script.js"
-        ]
-        return any(k in lower for k in intent_keywords)
+        if tool_name == "initialize_project":
+            p_slug = str(args.get("project_name") or args.get("title") or "project")
+            p_type = str(args.get("project_type") or "app")
+            return i18n.t("agent_action_init_proj").replace("{proj}", p_slug).replace("{ptype}", p_type), ""
+        elif tool_name == "create_file":
+            return i18n.t("agent_action_create").replace("{fname}", fname), fpath
+        elif tool_name == "edit_file":
+            return i18n.t("agent_action_edit").replace("{fname}", fname), fpath
+        elif tool_name == "read_file":
+            return i18n.t("agent_action_read").replace("{fname}", fname), fpath
+        elif tool_name == "delete_file":
+            return i18n.t("agent_action_delete").replace("{fname}", fname), fpath
+        elif tool_name == "rename_file":
+            new_p = os.path.basename(args.get("new_path", ""))
+            return i18n.t("agent_action_rename").replace("{fname}", fname).replace("{new_p}", new_p), args.get("new_path", fpath)
+        elif tool_name == "copy_file":
+            dst_p = os.path.basename(args.get("dest_path", ""))
+            return i18n.t("agent_action_copy").replace("{fname}", fname).replace("{dst_p}", dst_p), args.get("dest_path", fpath)
+        elif tool_name == "list_files":
+            return i18n.t("agent_action_list"), ""
+        elif tool_name == "search_code":
+            q = str(args.get("query", ""))[:30]
+            return i18n.t("agent_action_search").replace("{q}", q), ""
+        elif tool_name == "download_google_font":
+            fn = str(args.get("font_name", "Font"))
+            return i18n.t("agent_action_font").replace("{fn}", fn), ""
+        elif tool_name == "search_and_download_image":
+            q = str(args.get("query", ""))[:25]
+            return i18n.t("agent_action_image").replace("{q}", q), fpath
+        elif tool_name == "search_and_download_sound":
+            q = str(args.get("query", ""))[:25]
+            return i18n.t("agent_action_sound").replace("{q}", q), fpath
+        elif tool_name == "inspect_media_file":
+            return i18n.t("agent_action_inspect_media").replace("{fname}", fname), fpath
+        elif tool_name == "download_file_from_url":
+            return i18n.t("agent_action_download").replace("{fname}", fname), fpath
+        elif tool_name == "add_cdn_library":
+            lib = str(args.get("library_name", "CDN"))
+            return i18n.t("agent_action_cdn").replace("{lib}", lib), "index.html"
+        elif tool_name == "web_search":
+            q = str(args.get("query", ""))[:30]
+            return i18n.t("agent_action_web_search").replace("{q}", q), ""
+        elif tool_name == "fetch_web_doc":
+            u = str(args.get("url", ""))[:35]
+            return i18n.t("agent_action_web_doc").replace("{u}", u), ""
+        elif tool_name == "inspect_preview_dom":
+            return i18n.t("agent_action_dom"), ""
+        elif tool_name == "simulate_ui_interaction":
+            act = f"{args.get('action', 'click')} ({args.get('selector', '')})"
+            return i18n.t("agent_action_sim_ui").replace("{act}", act), ""
+        elif tool_name == "check_errors":
+            return i18n.t("agent_action_check_err"), ""
+        elif tool_name == "verify_project_completeness":
+            return i18n.t("agent_action_verify"), ""
+        elif tool_name == "resolve_missing_assets_and_icons":
+            return i18n.t("agent_action_assets"), ""
+        elif tool_name == "audit_workspace_files":
+            return i18n.t("agent_action_audit"), ""
+        elif tool_name == "execute_command":
+            cmd_sub = str(args.get('command', ''))[:36]
+            return i18n.t("agent_action_command").replace("{cmd}", cmd_sub), ""
+        elif tool_name == "install_package":
+            pkg = str(args.get('package_name', ''))
+            return i18n.t("agent_action_install").replace("{pkg}", pkg), ""
+        elif tool_name == "run_syntax_check":
+            return i18n.t("agent_action_syntax").replace("{fname}", fname), fpath
+        elif tool_name == "get_system_compilers":
+            return i18n.t("agent_action_compilers"), ""
+        elif tool_name == "git_operation":
+            act = str(args.get("action", "status"))
+            return i18n.t("agent_action_git").replace("{act}", act), ""
+        return i18n.t("agent_action_default").replace("{tool}", tool_name), fpath
+
+    def _paced_stream_create_file(self, norm_fp, full_content, step_key, human_title, start_from_line=0):
+        """
+        Kodları editöre satır satır canlı olarak akıtır (SCI_APPENDTEXT ile sıfır takılma).
+        Sunucu (LM Studio/Ollama) çıktıyı tamponlayıp tek pakette gönderse bile
+        toplam ~0.4 - 1.0 saniyelik düşük gecikmeli pürüzsüz bir akış sunar.
+        """
+        if start_from_line <= 0:
+            self.file_creation_started.emit(norm_fp)
+            time.sleep(0.03)
+
+        lines = full_content.replace("\r\n", "\n").splitlines()
+        total_lines = len(lines)
+        if total_lines <= 2:
+            self.live_code_stream_signal.emit(norm_fp, full_content)
+            time.sleep(0.03)
+            return
+
+        start_line = max(0, min(start_from_line, total_lines))
+        remaining = total_lines - start_line
+        if remaining <= 0:
+            self.live_code_stream_signal.emit(norm_fp, full_content)
+            return
+
+        if remaining <= 35:
+            chunk_size = 1
+            sleep_sec = 0.018
+        else:
+            target_steps = min(44, max(20, remaining // 3))
+            chunk_size = max(1, (remaining + target_steps - 1) // target_steps)
+            sleep_sec = 0.022
+
+        cur = start_line
+        while cur < total_lines and not self.is_aborted:
+            cur = min(total_lines, cur + chunk_size)
+            partial_text = full_content if cur >= total_lines else "\n".join(lines[:cur])
+            detail_txt = i18n.t("tool_live_writing").replace("{cur}", str(cur)).replace("{total}", str(total_lines))
+            self.stage_updated.emit(step_key, "tool", human_title, detail_txt, "running", norm_fp)
+            self.status_changed.emit(f"✍️ {norm_fp} ({cur}/{total_lines})")
+            self.live_code_stream_signal.emit(norm_fp, partial_text)
+            time.sleep(sleep_sec)
+
+    def _paced_stream_edit_file(self, norm_fp, search_str, replace_str, step_key, human_title, start_from_line=0):
+        """
+        Cerrahi düzenlemede (edit_file) önce hedef satırlara sıçrayıp eski kodu KIRMIZI işaretler,
+        ardından yeni satırları satır satır YEŞİL olarak yazar.
+        """
+        if start_from_line <= 0:
+            self.live_edit_started_signal.emit(norm_fp, search_str)
+            self.live_edit_stream_signal.emit(norm_fp, search_str, None)
+            time.sleep(0.18)
+
+        rep_lines = (replace_str or "").replace("\r\n", "\n").splitlines()
+        total_rep = len(rep_lines)
+        if total_rep <= 1:
+            self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
+            time.sleep(0.08)
+            return
+
+        start_line = max(0, min(start_from_line, total_rep))
+        remaining = total_rep - start_line
+        if remaining <= 0:
+            self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
+            return
+
+        if remaining <= 25:
+            chunk_size = 1
+            sleep_sec = 0.022
+        else:
+            target_steps = min(34, max(12, remaining // 2))
+            chunk_size = max(1, (remaining + target_steps - 1) // target_steps)
+            sleep_sec = 0.024
+
+        cur = start_line
+        while cur < total_rep and not self.is_aborted:
+            cur = min(total_rep, cur + chunk_size)
+            partial_rep = replace_str if cur >= total_rep else "\n".join(rep_lines[:cur])
+            detail_txt = i18n.t("tool_live_diff").replace("{cur}", str(cur)).replace("{total}", str(total_rep))
+            self.stage_updated.emit(step_key, "tool", human_title, detail_txt, "running", norm_fp)
+            self.status_changed.emit(f"⚡ {norm_fp} ({cur}/{total_rep})")
+            self.live_edit_stream_signal.emit(norm_fp, search_str, partial_rep)
+            time.sleep(sleep_sec)
 
     def run(self):
+        start_wall_time = time.time()
+        show_telemetry = settings.get("show_prompt_telemetry", True)
+        context_strategy = settings.get("context_strategy", "batch_final_audit")
+        cached_system_prompt = None
+        final_audit_done = False
+        failed_call_counts = {}
+        loop_guard_tripped = False
+
+        strategy_directives = {
+            "batch_final_audit": (
+                "\n[EXECUTION STRATEGY — BATCH GENERATION + FINAL AUDIT (KV-CACHE MODE)]:\n"
+                "- After creating `plan.md`, generate all planned project source files smoothly across minimal turns without stopping to re-read files you just created.\n"
+                "- Once you finish generating files, an automated full-project audit will verify completeness, links, and syntax.\n"
+            ),
+            "incremental_sync": (
+                "\n[EXECUTION STRATEGY — INCREMENTAL KV-CACHE SYNC]:\n"
+                "- Intermediate turns preserve your system prompt for fast KV-Cache reuse. Track your own edits and call `read_file` whenever you need to re-inspect an older file.\n"
+            ),
+            "full_rescan": ""
+        }
+        strategy_note = strategy_directives.get(context_strategy, "")
+
+        # 1. STAGE: PROJECT CONTEXT
+        self.stage_updated.emit("stage_context_1", "context", i18n.t("stage_ctx_scanning"), i18n.t("stage_ctx_scanning_detail"), "running", "")
+        base_system_prompt = settings.get_grounded_system_prompt(self.workspace_dir)
+        workspace_context, loaded_files, total_chars = self._collect_workspace_context()
+
+        est_ctx_tokens = int((len(base_system_prompt) + total_chars) / 3.8)
+        self.context_usage_updated.emit(est_ctx_tokens, len(loaded_files))
+
+        file_summary = (
+            i18n.t("stage_ctx_loaded")
+            .replace("{files}", str(len(loaded_files)))
+            .replace("{kb}", str(round(total_chars / 1024, 1)))
+            .replace("{tok}", f"{est_ctx_tokens:,}")
+            if loaded_files else i18n.t("stage_ctx_empty")
+        )
+        sample_names = ", ".join(loaded_files[:4])
+        if len(loaded_files) > 4:
+            sample_names += f" (+{len(loaded_files) - 4})"
+        self.stage_updated.emit("stage_context_1", "context", file_summary, sample_names, "completed", "")
+
+        # 2. STAGE: MEMORY
+        self.stage_updated.emit("stage_memory", "memory", i18n.t("stage_mem_packing"), "", "running", "")
         messages = []
-        for h_msg in self.history_messages[-8:]:
+        for h_msg in self.history_messages[-6:]:
             role = h_msg.get("role")
             content = h_msg.get("content", "").strip()
             if role in ("user", "assistant") and content:
@@ -128,141 +369,572 @@ class AutonomousAgentWorker(QThread):
         if not messages or messages[-1].get("content") != self.prompt:
             messages.append({"role": "user", "content": self.prompt})
 
-        max_turns = 10
+        self.stage_updated.emit(
+            "stage_memory", "memory",
+            i18n.t("stage_mem_ready"),
+            i18n.t("stage_mem_ready_detail").replace("{count}", str(len(messages))),
+            "completed", ""
+        )
+
+        cur_model = settings.get_active_model() or "Model"
+        max_turns = int(settings.get("max_agent_turns", 15))
         current_turn = 0
-        thought_emitted = False
-        premature_retry_count = 0
-        files_created_in_session = 0
+        nudge_attempts = 0
+        action_counter = 0
+        last_modified_files = []
 
         while current_turn < max_turns and not self.is_aborted:
             current_turn += 1
+            turn_prefix = i18n.t("stage_turn_prefix").replace("{turn}", str(current_turn)) if current_turn > 1 else ""
+
+            if current_turn == 1:
+                cached_system_prompt = base_system_prompt + workspace_context + strategy_note
+                system_prompt = cached_system_prompt
+            elif context_strategy == "full_rescan":
+                ctx_step_id = f"stage_context_{current_turn}"
+                self.stage_updated.emit(
+                    ctx_step_id, "context",
+                    i18n.t("stage_ctx_refreshing").replace("{prefix}", turn_prefix),
+                    i18n.t("stage_ctx_refreshing_detail"),
+                    "running", ""
+                )
+                base_system_prompt = settings.get_grounded_system_prompt(self.workspace_dir)
+                workspace_context, loaded_files, total_chars = self._collect_workspace_context()
+                msg_chars = sum(len(str(m.get("content", ""))) for m in messages)
+                est_ctx_tokens = int((len(base_system_prompt) + total_chars + msg_chars) / 3.8)
+                self.context_usage_updated.emit(est_ctx_tokens, len(loaded_files))
+
+                mod_info = (
+                    i18n.t("stage_updated_files_prefix").replace("{files}", ", ".join(last_modified_files[-3:]))
+                    if last_modified_files else ""
+                )
+                if show_telemetry:
+                    self.stage_updated.emit(
+                        ctx_step_id, "context",
+                        i18n.t("stage_ctx_ready").replace("{prefix}", turn_prefix).replace("{files}", str(len(loaded_files))).replace("{tok}", f"{est_ctx_tokens:,}"),
+                        i18n.t("stage_ctx_ready_detail").replace("{mod}", mod_info).replace("{kb}", str(round(total_chars / 1024, 1))),
+                        "completed", ""
+                    )
+                system_prompt = base_system_prompt + workspace_context
+            else:
+                # KV Cache Koruması: system_prompt sabit kalır, GPU baştan prefill yapmaz
+                system_prompt = cached_system_prompt
+                if show_telemetry:
+                    ctx_step_id = f"stage_context_{current_turn}"
+                    mod_info = ", ".join(last_modified_files[-3:]) if last_modified_files else "workspace"
+                    self.stage_updated.emit(
+                        ctx_step_id, "context",
+                        i18n.t("stage_kv_cache_preserved").replace("{prefix}", turn_prefix),
+                        i18n.t("stage_kv_cache_detail").replace("{files}", mod_info),
+                        "completed", ""
+                    )
+            msg_chars = sum(len(str(m.get("content", ""))) for m in messages)
+            turn_prompt_tokens = int((len(system_prompt) + msg_chars) / 3.8)
+            self.context_usage_updated.emit(turn_prompt_tokens, len(loaded_files))
+
+            llm_step_id = f"stage_llm_{current_turn}"
+            turn_first_token = False
+            turn_thought_emitted = False
+            prefill_start = time.time()
+
+            self.stage_updated.emit(
+                llm_step_id, "llm",
+                i18n.t("stage_llm_reading").replace("{prefix}", turn_prefix).replace("{sec}", "0.0"),
+                i18n.t("stage_llm_reading_detail").replace("{tok}", f"{turn_prompt_tokens:,}").replace("{files}", str(len(loaded_files))),
+                "running", ""
+            )
+            self.status_changed.emit(
+                i18n.t("status_reading_prompt").replace("{prefix}", turn_prefix).replace("{sec}", "0.0").replace("{tok}", f"{turn_prompt_tokens:,}")
+            )
+
+            stop_heartbeat = threading.Event()
+
+            def _prefill_heartbeat(step_id=llm_step_id, t_pref=turn_prefix, p_tok=turn_prompt_tokens, f_cnt=len(loaded_files), p_start=prefill_start, ev=stop_heartbeat):
+                while not ev.wait(0.4):
+                    if self.is_aborted:
+                        break
+                    el = round(time.time() - p_start, 1)
+                    self.stage_updated.emit(
+                        step_id, "llm",
+                        i18n.t("stage_llm_reading").replace("{prefix}", t_pref).replace("{sec}", str(el)),
+                        i18n.t("stage_llm_reading_detail").replace("{tok}", f"{p_tok:,}").replace("{files}", str(f_cnt)),
+                        "running", ""
+                    )
+                    self.status_changed.emit(
+                        i18n.t("status_reading_prompt").replace("{prefix}", t_pref).replace("{sec}", str(el)).replace("{tok}", f"{p_tok:,}")
+                    )
+
+            hb_thread = threading.Thread(target=_prefill_heartbeat, daemon=True)
+            hb_thread.start()
+
             accumulated_response = ""
-            emitted_clean_text = ""
+            last_emitted_clean = ""
             live_streaming_file = None
             last_live_emit_time = 0
+            completed_native_tool_calls = []
+            focused_edit_file = None
+            displayed_lines_per_file = {}
+            pre_executed_init_ids = set()
+            thought_step_id = f"stage_thought_{current_turn}"
 
-            base_system_prompt = settings.get_grounded_system_prompt(self.workspace_dir)
-            workspace_context = self._collect_workspace_context()
-            system_prompt = base_system_prompt + self._collect_ide_telemetry() + workspace_context
+            turn_attachments = list(self.attachments) if current_turn == 1 else []
+            if hasattr(self.registry, "pending_multimodal_files") and self.registry.pending_multimodal_files:
+                for mf in self.registry.pending_multimodal_files:
+                    if mf not in turn_attachments:
+                        turn_attachments.append(mf)
+                self.registry.pending_multimodal_files.clear()
 
             stream = LLMClient.stream_chat(
                 messages,
                 system_prompt=system_prompt,
-                attachments=self.attachments if current_turn == 1 else None
+                attachments=turn_attachments if turn_attachments else None
             )
 
             for event_type, payload in stream:
                 if self.is_aborted:
+                    stop_heartbeat.set()
                     break
 
-                if event_type == "thought":
-                    thought_emitted = True
+                if not turn_first_token and event_type in ("thought", "chunk", "tool_delta", "tool_call_completed"):
+                    turn_first_token = True
+                    stop_heartbeat.set()
+                    ttft_sec = round(time.time() - prefill_start, 1)
+                    self.stage_updated.emit(
+                        llm_step_id, "llm",
+                        i18n.t("stage_llm_done").replace("{prefix}", turn_prefix).replace("{sec}", str(ttft_sec)),
+                        i18n.t("stage_llm_done_detail").replace("{tok}", f"{turn_prompt_tokens:,}").replace("{model}", cur_model),
+                        "completed", ""
+                    )
+                    self.status_changed.emit(i18n.t("status_generating").replace("{prefix}", turn_prefix))
+
+                if event_type == "status":
+                    if turn_first_token:
+                        self.status_changed.emit(payload)
+
+                elif event_type == "thought":
+                    if not turn_thought_emitted:
+                        turn_thought_emitted = True
+                        self.stage_updated.emit(
+                            thought_step_id, "thought",
+                            i18n.t("stage_thought_running").replace("{prefix}", turn_prefix),
+                            i18n.t("stage_thought_running_detail"),
+                            "running", ""
+                        )
+                    self.status_changed.emit(i18n.t("agent_status_reasoning"))
                     self.thought_received.emit(payload)
 
                 elif event_type == "stats":
                     t_count, tps = payload
                     self.stats_updated.emit(t_count, tps)
 
-                elif event_type == "chunk":
-                    if thought_emitted:
+                elif event_type == "tool_delta":
+                    if turn_thought_emitted:
                         self.thought_finished.emit()
-                        thought_emitted = False
+                        self.stage_updated.emit(thought_step_id, "thought", i18n.t("stage_thought_done").replace("{prefix}", turn_prefix), "", "completed", "")
+                        turn_thought_emitted = False
+
+                    tool_name, arg_chunk, full_args, tc_idx = payload
+
+                    # Eğer initialize_project akıyorsa ve argümanları tamamlandıysa klasörü anında hazırla
+                    if tool_name == "initialize_project" and tc_idx not in pre_executed_init_ids:
+                        p_name = HybridCodeParser.extract_partial_json_string(full_args, "project_name")
+                        p_type = HybridCodeParser.extract_partial_json_string(full_args, "project_type")
+                        if p_name and p_type and full_args.rstrip().endswith("}"):
+                            pre_executed_init_ids.add(tc_idx)
+                            init_args = {"project_name": p_name, "project_type": p_type}
+                            h_title, _ = self._format_action_title("initialize_project", init_args)
+                            step_key = f"action_{current_turn}_initialize_project_{tc_idx}"
+                            self.stage_updated.emit(step_key, "tool", h_title, i18n.t("tool_executing"), "running", "")
+                            self._execute_tool("initialize_project", init_args)
+                            self.stage_updated.emit(
+                                step_key, "tool", h_title,
+                                i18n.t("tool_init_proj_ok").replace("{path}", os.path.basename(self.workspace_dir)),
+                                "completed", ""
+                            )
+
+                    target_fp = (
+                        HybridCodeParser.extract_partial_json_string(full_args, "file_path")
+                        or HybridCodeParser.extract_partial_json_string(full_args, "save_path")
+                        or HybridCodeParser.extract_partial_json_string(full_args, "path")
+                        or HybridCodeParser.extract_partial_json_string(full_args, "filename")
+                    )
+
+                    if not target_fp and tool_name in ("create_file", "edit_file"):
+                        # JSON anahtarları alfabetik gelirse (content önce, file_path sonra) canlı satır sayacını göster
+                        now = time.time()
+                        if now - last_live_emit_time > 0.12:
+                            partial_body = (
+                                HybridCodeParser.extract_partial_json_string(full_args, "content")
+                                or HybridCodeParser.extract_partial_json_string(full_args, "replace_string")
+                            )
+                            if partial_body:
+                                last_live_emit_time = now
+                                l_cnt = partial_body.count("\n") + 1
+                                self.status_changed.emit(f"✍️ {tool_name} ({l_cnt} satır üretiliyor...)")
+
+                    if target_fp:
+                        norm_fp = HybridCodeParser.normalize_path(target_fp)
+                        if HybridCodeParser.is_valid_completed_filename(norm_fp):
+                            now = time.time()
+                            step_key = f"action_{current_turn}_{tool_name}_{norm_fp}"
+                            stream_key_create = f"create_{tc_idx}_{norm_fp}"
+                            stream_key_edit = f"edit_{tc_idx}_{norm_fp}"
+
+                            if tool_name == "create_file":
+                                if (tc_idx, norm_fp) != live_streaming_file:
+                                    live_streaming_file = (tc_idx, norm_fp)
+                                    self.file_creation_started.emit(norm_fp)
+                                    h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
+                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                    self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
+
+                                partial_code = HybridCodeParser.extract_partial_json_string(full_args, "content")
+                                if partial_code is not None:
+                                    total_l = partial_code.count("\n") + (1 if partial_code else 0)
+                                    prev_l = displayed_lines_per_file.get(stream_key_create, 0)
+                                    # Sunucu gerçekten token akıtıyorsa (tek parça devasa dump değilse) canlı yaz
+                                    if len(arg_chunk) < 400 and total_l >= prev_l and (now - last_live_emit_time >= 0.045):
+                                        last_live_emit_time = now
+                                        displayed_lines_per_file[stream_key_create] = total_l
+                                        h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
+                                        self.stage_updated.emit(
+                                            step_key, "tool", h_title,
+                                            i18n.t("tool_live_writing").replace("{cur}", str(total_l)).replace("{total}", str(total_l)),
+                                            "running", norm_fp
+                                        )
+                                        self.live_code_stream_signal.emit(norm_fp, partial_code)
+
+                            elif tool_name == "edit_file":
+                                search_str = HybridCodeParser.extract_partial_json_string(full_args, "search_string")
+                                replace_str = HybridCodeParser.extract_partial_json_string(full_args, "replace_string")
+                                h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
+
+                                if search_str and (tc_idx, norm_fp) != focused_edit_file:
+                                    focused_edit_file = (tc_idx, norm_fp)
+                                    live_streaming_file = (tc_idx, norm_fp)
+                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                    self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
+                                    self.live_edit_started_signal.emit(norm_fp, search_str)
+
+                                if search_str and replace_str is not None:
+                                    total_r = replace_str.count("\n") + (1 if replace_str else 0)
+                                    prev_r = displayed_lines_per_file.get(stream_key_edit, 0)
+                                    if len(arg_chunk) < 350 and total_r >= prev_r and (now - last_live_emit_time >= 0.045):
+                                        last_live_emit_time = now
+                                        displayed_lines_per_file[stream_key_edit] = total_r
+                                        self.stage_updated.emit(
+                                            step_key, "tool", h_title,
+                                            i18n.t("tool_live_diff").replace("{cur}", str(total_r)).replace("{total}", str(total_r)),
+                                            "running", norm_fp
+                                        )
+                                        self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
+
+                elif event_type == "tool_call_completed":
+                    tc_id, tool_name, full_args, tc_idx = payload
+                    parsed_args = HybridCodeParser._robust_json_parse(full_args)
+                    if parsed_args is None:
+                        parsed_args = {}
+                    completed_native_tool_calls.append((tc_id, tool_name, full_args, parsed_args, tc_idx))
+
+                elif event_type == "chunk":
+                    if turn_thought_emitted:
+                        self.thought_finished.emit()
+                        self.stage_updated.emit(thought_step_id, "thought", i18n.t("stage_thought_done").replace("{prefix}", turn_prefix), "", "completed", "")
+                        turn_thought_emitted = False
 
                     accumulated_response += payload
+                    t_type, norm_fp, t_data = HybridCodeParser.extract_live_streaming_tool(accumulated_response)
 
-                    # 1. ANINDA DOSYA AÇMA & CANLI KOD AKIŞI (Yalnızca GEÇERLİ tam dosya adlarında!)
-                    streaming_fp, partial_code = HybridCodeParser.extract_live_streaming_file(accumulated_response)
-                    if streaming_fp:
+                    if norm_fp:
                         now = time.time()
-                        if streaming_fp != live_streaming_file:
-                            live_streaming_file = streaming_fp
-                            self.file_creation_started.emit(streaming_fp)
-                            h_title, _ = self._format_action_title("create_file", {"file_path": streaming_fp})
-                            self.action_started.emit("create_file", h_title + " (Canlı Akıyor...)", streaming_fp)
+                        step_key = f"action_{current_turn}_{t_type}_{norm_fp}"
 
-                        if now - last_live_emit_time > 0.08:
-                            last_live_emit_time = now
-                            self.live_code_stream_signal.emit(streaming_fp, partial_code)
+                        if t_type == "edit_file":
+                            search_str, replace_str = t_data
+                            h_title, _ = self._format_action_title("edit_file", {"file_path": norm_fp})
+                            if search_str and focused_edit_file != norm_fp:
+                                focused_edit_file = norm_fp
+                                live_streaming_file = norm_fp
+                                self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
+                                self.live_edit_started_signal.emit(norm_fp, search_str)
 
-                    # 2. SOHBET KORUMA KALKANI (İndeks kaymasını önleyen tam metin senkronizasyonu)
+                            if search_str and now - last_live_emit_time > 0.04:
+                                last_live_emit_time = now
+                                if replace_str is not None:
+                                    displayed_lines_per_file[f"edit_{norm_fp}"] = len(replace_str.splitlines())
+                                self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
+
+                        elif t_type == "create_file":
+                            h_title, _ = self._format_action_title("create_file", {"file_path": norm_fp})
+                            if norm_fp != live_streaming_file:
+                                live_streaming_file = norm_fp
+                                self.file_creation_started.emit(norm_fp)
+                                self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
+
+                            if now - last_live_emit_time > 0.04:
+                                last_live_emit_time = now
+                                line_cnt = len((t_data or "").splitlines())
+                                displayed_lines_per_file[norm_fp] = line_cnt
+                                self.stage_updated.emit(
+                                    step_key, "tool", h_title,
+                                    i18n.t("tool_live_writing").replace("{cur}", str(line_cnt)).replace("{total}", str(line_cnt)),
+                                    "running", norm_fp
+                                )
+                                self.live_code_stream_signal.emit(norm_fp, t_data)
+
                     clean_chat = HybridCodeParser.strip_tools_and_code_for_chat(accumulated_response)
-                    if clean_chat != emitted_clean_text:
-                        emitted_clean_text = clean_chat
-                        self.chunk_received.emit("__FULL_REPLACE__:" + clean_chat)
+                    if clean_chat != last_emitted_clean:
+                        last_emitted_clean = clean_chat
+                        self.turn_text_updated.emit(current_turn, clean_chat)
 
                 elif event_type == "error":
-                    if thought_emitted:
+                    stop_heartbeat.set()
+                    if turn_thought_emitted:
                         self.thought_finished.emit()
+                    self.stage_updated.emit("stage_error", "error", i18n.t("stage_comm_error"), str(payload), "failed", "")
                     self.error_occurred.emit(payload)
                     self.agent_finished.emit()
                     return
 
-            if thought_emitted:
+            stop_heartbeat.set()
+
+            if turn_thought_emitted:
                 self.thought_finished.emit()
-                thought_emitted = False
+                self.stage_updated.emit(thought_step_id, "thought", i18n.t("stage_thought_done").replace("{prefix}", turn_prefix), "", "completed", "")
+                turn_thought_emitted = False
 
-            if self.is_aborted or not accumulated_response.strip():
+            if self.is_aborted:
                 break
 
-            tool_calls = HybridCodeParser.parse_all_actions(accumulated_response)
+            text_tool_calls = HybridCodeParser.parse_all_actions(accumulated_response)
+            all_turn_tools = []
+            used_native_tools = len(completed_native_tool_calls) > 0
 
-            if not tool_calls:
-                if premature_retry_count < 2 and self._is_premature_announcement(accumulated_response, files_created_in_session):
-                    premature_retry_count += 1
-                    messages.append({"role": "assistant", "content": accumulated_response})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            "⚠️ [SİSTEM UYARISI]: Dosyayı oluşturacağını belirttin fakat kodu yazmadın! "
-                            "Kullanıcıdan onay bekleme. DERHAL [TOOL: create_file]{\"file_path\": \"...\", \"content\": \"...\"}[/TOOL] "
-                            "ile dosyanın tüm kodlarını eksiksiz yaz!"
-                        )
-                    })
+            if used_native_tools:
+                for tc_id, t_name, raw_args_str, p_args, tc_idx in completed_native_tool_calls:
+                    all_turn_tools.append((tc_id, t_name, raw_args_str, p_args, tc_idx))
+            else:
+                for idx_t, (t_name, p_args) in enumerate(text_tool_calls):
+                    tc_id = f"call_hyb_{current_turn}_{idx_t}"
+                    all_turn_tools.append((tc_id, t_name, json.dumps(p_args, ensure_ascii=False), p_args, idx_t))
+
+            if not all_turn_tools:
+                suspicious_patterns = [
+                    r'edit_file', r'create_file', r'initialize_project', r'düzenle', r'değiştir', r'güncelley',
+                    r'ekleyece', r'silece', r'yazacağı', r'oluşturaca', r'başlıyorum', r'indiriyor'
+                ]
+                text_lower = accumulated_response.lower()
+                intends_action = any(re.search(pat, text_lower) for pat in suspicious_patterns)
+
+                if intends_action and nudge_attempts < 2:
+                    nudge_attempts += 1
+                    messages.append({"role": "assistant", "content": accumulated_response or "Starting execution."})
+                    nudge_prompt = (
+                        "[SYSTEM REMINDER]: You stated an intention to perform an action but finished your turn without calling any tool! "
+                        "Please invoke `initialize_project`, `create_file`, `edit_file`, or the appropriate tool IMMEDIATELY!"
+                    )
+                    messages.append({"role": "user", "content": nudge_prompt})
+                    self.status_changed.emit(i18n.t("status_nudging"))
                     continue
+
+                if context_strategy == "batch_final_audit" and not final_audit_done and action_counter > 0 and not loop_guard_tripped:
+                    final_audit_done = True
+                    self.stage_updated.emit(
+                        "stage_final_audit", "diagnostics",
+                        i18n.t("stage_final_audit_running"),
+                        i18n.t("stage_final_audit_detail"),
+                        "running", ""
+                    )
+                    fresh_ctx, loaded_files, total_chars = self._collect_workspace_context()
+                    audit_issues = ProjectDiagnosticsEngine.audit_entire_project(self.workspace_dir)
+                    comp_report = self.registry.verify_project_completeness()
+                    has_critical = bool(audit_issues) or ("❌" in comp_report) or ("[KRİTİK EKSİKLER]" in comp_report)
+
+                    if has_critical and current_turn < max_turns:
+                        self.stage_updated.emit(
+                            "stage_final_audit", "diagnostics",
+                            i18n.t("stage_final_audit_fixing"),
+                            comp_report.splitlines()[0][:80],
+                            "running", ""
+                        )
+                        messages.append({"role": "assistant", "content": accumulated_response or "Initial generation complete."})
+                        audit_prompt = (
+                            "[FINAL FULL-PROJECT AUDIT — FIX REMAINING ISSUES]:\n"
+                            "Below is the complete, up-to-date project codebase and the automated completeness/syntax report. "
+                            "Fix all missing files, broken links, or syntax errors immediately using `create_file` / `edit_file`.\n\n"
+                            f"{comp_report}\n\n{fresh_ctx}"
+                        )
+                        messages.append({"role": "user", "content": audit_prompt})
+                        continue
+                    else:
+                        self.stage_updated.emit(
+                            "stage_final_audit", "diagnostics",
+                            i18n.t("stage_final_audit_ok"),
+                            comp_report.splitlines()[0][:80],
+                            "completed", ""
+                        )
                 break
 
-            # TOKEN TASARRUFU: Bir önceki turun binlerce satırlık kodunu geçmişte sıkıştır
-            compressed_for_history = HybridCodeParser.compress_assistant_response_for_history(accumulated_response)
-            messages.append({"role": "assistant", "content": compressed_for_history})
+            openai_tool_calls_list = []
+            for tc_id, t_name, raw_args_str, p_args, _tc_idx in all_turn_tools:
+                openai_tool_calls_list.append({
+                    "id": tc_id,
+                    "type": "function",
+                    "function": {
+                        "name": t_name,
+                        "arguments": raw_args_str if isinstance(raw_args_str, str) and raw_args_str.strip() else json.dumps(p_args, ensure_ascii=False)
+                    }
+                })
 
-            tool_results_summary = []
-            for tool_name, args in tool_calls:
+            messages.append({
+                "role": "assistant",
+                "content": last_emitted_clean or "",
+                "tool_calls": openai_tool_calls_list
+            })
+
+            has_error = False
+            last_modified_files.clear()
+
+            for tc_id, tool_name, raw_args_str, args, tc_idx in all_turn_tools:
                 if self.is_aborted:
                     break
 
+                action_counter += 1
                 human_title, target_file = self._format_action_title(tool_name, args)
-                if target_file != live_streaming_file:
-                    self.action_started.emit(tool_name, human_title, target_file)
+                norm_target = HybridCodeParser.normalize_path(target_file) if target_file else ""
 
-                result = self._execute_tool(tool_name, args)
-                success = not str(result).startswith("Hata:")
+                step_key = f"action_{current_turn}_{tool_name}_{norm_target}" if norm_target else f"action_{current_turn}_{tool_name}_{ tc_idx if tool_name == 'initialize_project' else action_counter }"
+                self.stage_updated.emit(step_key, "tool", human_title, i18n.t("tool_executing"), "running", norm_target)
+                self.status_changed.emit(human_title.replace("`", ""))
 
-                self.action_finished.emit(success, str(result)[:200])
+                # CANLI KOD YAZMA VE CERRAHİ DIFF ANİMASYONU:
+                # Eğer sunucu (LM Studio) çıktıyı tamponladığı için satırlar henüz editörde canlı akmadıysa,
+                # dosyayı diske kaydetmeden önce kod penceresinde satır satır canlı olarak yaz!
+                if tool_name == "create_file" and norm_target:
+                    code_body = args.get("content") or args.get("code") or ""
+                    total_l = len(code_body.splitlines())
+                    already_shown = displayed_lines_per_file.get(f"create_{tc_idx}_{norm_target}", displayed_lines_per_file.get(norm_target, 0))
+                    if already_shown < total_l - 1 and len(code_body) > 15:
+                        self._paced_stream_create_file(
+                            norm_target, code_body, step_key, human_title, start_from_line=already_shown
+                        )
+                    else:
+                        if already_shown <= 0:
+                            self.file_creation_started.emit(norm_target)
+                        self.live_code_stream_signal.emit(norm_target, code_body)
 
-                if success and tool_name in ("create_file", "edit_file", "delete_file", "execute_command"):
-                    files_created_in_session += 1
-                    fpath = args.get("file_path", "")
-                    self.file_modified_signal.emit(fpath)
+                elif tool_name == "edit_file" and norm_target:
+                    s_str = args.get("search_string", "")
+                    r_str = args.get("replace_string", "")
+                    total_r = len((r_str or "").splitlines())
+                    already_shown_r = displayed_lines_per_file.get(f"edit_{tc_idx}_{norm_target}", displayed_lines_per_file.get(f"edit_{norm_target}", 0))
+                    if s_str and already_shown_r < max(1, total_r - 1):
+                        self._paced_stream_edit_file(
+                            norm_target, s_str, r_str, step_key, human_title, start_from_line=already_shown_r
+                        )
+                    else:
+                        if already_shown_r <= 0:
+                            self.live_edit_started_signal.emit(norm_target, s_str)
+                        self.live_edit_stream_signal.emit(norm_target, s_str, r_str)
 
-                tool_results_summary.append(f"[{tool_name} ({target_file})]: {result}")
+                if tool_name == "initialize_project" and tc_idx in pre_executed_init_ids:
+                    result = f"✓ Project workspace initialized at '{self.workspace_dir}'."
+                else:
+                    result = self._execute_tool(tool_name, args)
 
-            joined_results = "\n".join(tool_results_summary)
-            messages.append({
-                "role": "user",
-                "content": (
-                    f"[TOOL RESULTS]:\n{joined_results}\n\n"
-                    "Projede oluşturulması gereken sıradaki dosyayı HİÇ DURAKSAMADAN "
-                    "`create_file` ile oluştur. Tümü bittiyse 1 cümleyle açıkla ve bitir."
+                success = not str(result).startswith("Hata:") and not str(result).startswith("Error:")
+                exact_call_key = (tool_name, json.dumps(args, sort_keys=True, ensure_ascii=False)[:300])
+                if not success:
+                    has_error = True
+                    failed_call_counts[exact_call_key] = failed_call_counts.get(exact_call_key, 0) + 1
+                    fail_n = failed_call_counts[exact_call_key]
+                    if fail_n == 2:
+                        result = (
+                            f"{result}\n[LOOP GUARD WARNING]: This exact `{tool_name}` call failed twice in a row. "
+                            "Do NOT repeat identical parameters. Call `read_file` to inspect the exact lines or use a different approach."
+                        )
+                    elif fail_n >= 3:
+                        loop_guard_tripped = True
+                        self.stage_updated.emit(
+                            f"stage_loop_guard_{current_turn}", "error",
+                            i18n.t("stage_loop_guard"),
+                            i18n.t("stage_loop_guard_detail").replace("{tool}", tool_name),
+                            "failed", norm_target
+                        )
+                        result = f"{result}\n[LOOP GUARD HALTED]: Repeated identical failures detected ({tool_name}). Stopping loop."
+                else:
+                    failed_call_counts.pop(exact_call_key, None)
+
+                detail_msg = str(result).splitlines()[0][:80] if result else "✓ OK"
+                if tool_name == "read_file" and success:
+                    detail_msg = i18n.t("tool_file_read_ok").replace("{chars}", str(len(str(result))))
+                elif tool_name == "initialize_project" and success:
+                    detail_msg = i18n.t("tool_init_proj_ok").replace("{path}", os.path.basename(self.workspace_dir))
+
+                self.stage_updated.emit(
+                    step_key, "tool", human_title,
+                    detail_msg,
+                    "completed" if success else "failed",
+                    norm_target
                 )
-            })
 
+                if success and tool_name in (
+                    "initialize_project", "create_file", "edit_file", "delete_file", "rename_file", "copy_file",
+                    "download_google_font", "search_and_download_image", "search_and_download_sound",
+                    "download_file_from_url", "add_cdn_library", "resolve_missing_assets_and_icons",
+                    "audit_workspace_files", "execute_command"
+                ):
+                    if norm_target:
+                        last_modified_files.append(os.path.basename(norm_target))
+                    self.file_modified_signal.emit(norm_target)
+
+                tool_out_str = str(result)
+                if context_strategy == "incremental_sync" and success and norm_target:
+                    tool_out_str += f"\n[Incremental Sync]: Workspace updated ({norm_target})."
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "name": tool_name,
+                    "content": tool_out_str
+                })
+
+                if loop_guard_tripped:
+                    break
+
+            if loop_guard_tripped:
+                break
+
+            if show_telemetry:
+                fb_step_id = f"stage_feedback_{current_turn}"
+                self.stage_updated.emit(
+                    fb_step_id, "memory",
+                    i18n.t("stage_feedback_sent").replace("{turn}", str(current_turn)),
+                    i18n.t("stage_feedback_detail").replace("{count}", str(len(all_turn_tools))).replace("{files}", ", ".join(last_modified_files[:3]) or "system"),
+                    "completed", ""
+                )
+
+        # 4. STAGE: DIAGNOSTICS & COMPLETION
+        self.stage_updated.emit("stage_diag", "diagnostics", i18n.t("stage_diag_running"), i18n.t("stage_diag_running_detail"), "running", "")
+        issues = ProjectDiagnosticsEngine.audit_entire_project(self.workspace_dir)
+        total_time = round(time.time() - start_wall_time, 1)
+
+        if issues:
+            self.stage_updated.emit("stage_diag", "diagnostics", i18n.t("stage_diag_issues").replace("{count}", str(len(issues))), f"{issues[0]['file']}: {issues[0]['message'][:50]}", "failed", "")
+        else:
+            self.stage_updated.emit("stage_diag", "diagnostics", i18n.t("stage_diag_ok"), i18n.t("stage_diag_ok_detail").replace("{sec}", str(total_time)), "completed", "")
+
+        self.stage_updated.emit("stage_done", "done", i18n.t("stage_all_done"), i18n.t("stage_all_done_detail").replace("{sec}", str(total_time)), "completed", "")
+        self.status_changed.emit(i18n.t("chat_process_ready"))
         self.agent_finished.emit()
 
     def _execute_tool(self, name, args):
         if not hasattr(self.registry, name):
-            return f"Hata: '{name}' adında bir araç bulunamadı."
+            return f"Error: '{name}' tool not found."
         try:
             method = getattr(self.registry, name)
             return method(**args)
         except Exception as e:
-            return f"Hata ({name}): {str(e)}"
+            return f"Error ({name}): {str(e)}"

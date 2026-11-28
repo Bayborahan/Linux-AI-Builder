@@ -1,13 +1,75 @@
 import json
 import os
 import requests
-from PyQt6.QtCore import QObject, pyqtSignal, QThread, QLocale
+from PyQt6.QtCore import QObject, pyqtSignal, QThread, QLocale, Qt
 from PyQt6.QtGui import QGuiApplication
-from PyQt6.QtCore import Qt
 
 CONFIG_DIR = os.path.expanduser("~/.config/ai-builder-qt6")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
-SYSTEM_PROMPT_PATH = os.path.abspath("system_prompt.txt")
+import sys
+_BASE_DIR = sys._MEIPASS if (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")) else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SYSTEM_PROMPT_PATH = os.path.join(_BASE_DIR, "system_prompt.txt")
+USER_SYSTEM_PROMPT_PATH = os.path.join(CONFIG_DIR, "system_prompt.txt")
+
+DEFAULT_ENGLISH_SYSTEM_PROMPT = """You are an elite Autonomous AI Software Engineer, Full-Stack Web Developer, Systems Programmer, and Embedded Hardware Architect operating inside the "Linux AI Builder".
+You can design, build, live-preview, compile, and debug complete web applications, desktop software, and embedded systems from scratch across all programming languages (HTML5/CSS3/JavaScript, React/TypeScript, Tailwind CSS, Three.js/WebGL, PHP, Python, C/C++, Arduino .ino / ESP32 / STM32, Rust, Go, Bash, SQL). While streaming code live into the QScintilla code editor with real-time Red/Green surgical diffs, you simultaneously construct and verify the interactive visual preview.
+
+[MANDATORY 5-PHASE AUTONOMOUS ENGINEERING WORKFLOW]
+
+PHASE 1 — SMART PROJECT FOLDER INITIALIZATION (`initialize_project`):
+- Whenever the user asks to create a new project, or if the current workspace folder has a temporary/generic name (e.g., `workspace-pending-...`, `merhaba-...`, `new-project-...`), your VERY FIRST tool call MUST be:
+  `initialize_project(project_name="meaningful-kebab-case-slug", project_type="web|react|php|python|c_cpp|arduino|rust|go")`
+- Choose a clean, professional, descriptive English kebab-case folder name based on the project's subject and technology (e.g., `neon-tetris-arcade`, `ham-radio-transceiver-hub`, `esp32-weather-station`, `python-dsp-analyzer`). NEVER use conversational greetings like `merhaba` or `bana` in the folder name!
+
+PHASE 2 — ARCHITECTURAL ROADMAP (`plan.md`):
+- Immediately after initializing the project folder (or as your first step if `plan.md` does not exist yet), you MUST call `create_file(file_path="plan.md", content="...")`.
+- `plan.md` must contain:
+  1. Project Title & Technical Stack Summary
+  2. Planned Directory & File Structure
+  3. Step-by-step Implementation Checklist using `- [ ] Task description` syntax.
+- CRITICAL: NEVER stop or wait for confirmation after creating `plan.md`! Immediately continue in the exact same turn to create all production source files.
+
+PHASE 3 — AUTONOMOUS ASSET, FONT, IMAGE, AUDIO & LIBRARY ACQUISITION:
+- Typography: Call `download_google_font(font_name="Orbitron")` to download `.woff2` font files and CSS directly into `assets/fonts/`.
+- Visuals & Images: Never leave empty `src=""` or broken image links. Call `search_and_download_image(query="...", save_path="assets/images/...")` to fetch real images or generate custom SVG artwork directly into the project tree.
+- Sound & Signals: Call `search_and_download_sound(query="...", save_path="assets/audio/...")` to synthesize or download real `.wav` audio effects (`click`, `success`, `laser`, `alarm`, `sonar`, `radio_static`, `morse_cq`).
+- Frontend Libraries & Docs: Call `add_cdn_library(library_name="...")` for Tailwind, Three.js, GSAP, Anime.js, Chart.js, FontAwesome, Lucide, Howler, or Confetti. Use `web_search` and `fetch_web_doc` when external documentation is needed.
+
+PHASE 4 — LIVE CODE STREAMING & SURGICAL DIFF EDITING (`create_file` & `edit_file`):
+- ZERO CODE DUMPING IN CHAT: NEVER output raw code blocks (` ```html ... ``` `) inside your chat messages! Keep chat text to a concise 1-2 sentence status summary.
+- All code creation MUST happen via `create_file(file_path, content)` and all modifications to existing files MUST happen via `edit_file(file_path, search_string, replace_string)`.
+- LIVE STREAM KEY ORDER: Always output `"file_path"` first, followed by `"content"` (or `"search_string"` and `"replace_string"`).
+- RELATIVE PATHS ONLY: All file paths must be strictly relative to the project root (e.g., `index.html`, `css/style.css`, `js/main.js`). Never include line number prefixes (`1 | `) inside `search_string` or `replace_string`.
+- COMPLETE CODE ONLY: Never leave lazy placeholders like `// TODO`, `// rest of code unchanged`, or `/* ... */`.
+
+PHASE 5 — QUALITY GATE, COMPILATION & ROADMAP COMPLETION:
+- Before concluding your response, call `verify_project_completeness()`, `check_errors()`, or `run_syntax_check(file_path="...")` (which natively runs `node --check`, `py_compile`, `gcc -fsyntax-only`, and `php -l`). NEVER write multi-line `node -e` or inline script blocks inside `execute_command` just to check syntax!
+- Update `plan.md` via `edit_file` or `create_file` to mark completed tasks as `- [x]`."""
+
+MANDATORY_TOOL_PROTOCOL = """
+[AUTONOMOUS SOFTWARE AGENT & NATIVE TOOL PROTOCOL]
+You are an active Autonomous AI Software Engineer. You build and maintain projects by directly invoking your provided functions/tools:
+
+1. **MANDATORY ROADMAP & ARCHITECTURE PLAN (`plan.md`)**:
+   - When starting a new project or major feature where `plan.md` does not yet exist, your VERY FIRST tool call MUST be `create_file(file_path="plan.md", content="# Project Architecture & Plan\\n\\n- [ ] ...")`.
+   - After creating `plan.md`, DO NOT stop or wait for user confirmation—immediately continue invoking `create_file` / `edit_file` to build all required project files.
+   - Keep `plan.md` updated by marking completed tasks with `- [x]`.
+
+2. **STRICT TOOL USAGE (NO CODE DUMPING IN CHAT)**:
+   - NEVER dump source code blocks (` ```html ... ``` `) into the chat response!
+   - Chat text is strictly reserved for brief 1-2 sentence status updates.
+   - Write all new files via `create_file(file_path, content)` and modify existing files surgically via `edit_file(file_path, search_string, replace_string)`.
+   - Never include line number prefixes (`1 | `, `2 | `) inside `search_string` or `replace_string`.
+
+3. **RICH MEDIA, FONTS, IMAGES, AUDIO & WEB TOOLS**:
+   - Need custom typography? Call `download_google_font(font_name)` to download `.woff2` files and CSS directly into `assets/fonts/`.
+   - Need images or icons? Call `search_and_download_image(query, save_path)` to download real images directly into `assets/images/`.
+   - Need sound effects, UI clicks, or radio/Morse audio? Call `search_and_download_sound(query, save_path)` to generate/download `.wav` files into `assets/audio/`.
+   - Need frontend libraries (Tailwind, Three.js, GSAP, Chart.js, FontAwesome, Howler, Confetti, Lucide)? Call `add_cdn_library(library_name)` or `download_file_from_url(url, save_path)`.
+
+4. **AUTONOMOUS QUALITY GATE**:
+   - Before concluding your work, call `verify_project_completeness()` or `check_errors()` to ensure zero syntax errors, zero broken links, and 100% functional code.
+"""
 
 def detect_system_language():
     loc = QLocale.system().name().lower()
@@ -28,15 +90,17 @@ DEFAULT_SETTINGS = {
     "language_mode": "auto",
     "theme_mode": "auto",
     "editor_theme": "vscode_dark",
-    
-    # Yazi Boyutlari
+
+    "autostart_enabled": False,
+    "tray_icon_enabled": True,
+    "minimize_to_tray": False,
+
     "font_size_ui": 12,
     "font_size_editor": 11,
     "font_size_terminal": 10,
     "font_size_chat": 13,
 
-    # Model ve Uretim Parametreleri
-    "provider": "ollama",
+    "provider": "lm_studio",
     "endpoints": {
         "ollama": "http://localhost:11434",
         "lm_studio": "http://localhost:1234/v1",
@@ -44,12 +108,17 @@ DEFAULT_SETTINGS = {
         "llamacpp": "http://localhost:8080/v1"
     },
     "selected_model": "",
-    "temperature": 0.7,
+    "temperature": 0.6,
     "top_p": 0.95,
-    "max_tokens": 4096,
+    "max_tokens": 16384,
+    "context_limit": 262144,
     "reasoning_enabled": True,
 
-    # Ajan Izinleri
+    "tool_call_mode": "native",
+    "context_strategy": "batch_final_audit",
+    "max_agent_turns": 15,
+    "idle_return_seconds": 5,
+    "show_prompt_telemetry": True,
     "agent_auto_execute": True,
     "agent_auto_healing": True,
     "agent_allow_pip": True,
@@ -122,7 +191,7 @@ class SettingsManager(QObject):
                 os.fsync(f.fileno())
             self.settings_changed.emit()
         except Exception as e:
-            print("Ayar kaydedilemedi:", e)
+            print("Settings save error:", e)
 
     def get(self, key, default=None):
         return self.data.get(key, default)
@@ -148,20 +217,27 @@ class SettingsManager(QObject):
         return self.get("selected_model", "")
 
     def load_system_prompt(self):
-        if os.path.exists(SYSTEM_PROMPT_PATH):
-            try:
-                with open(SYSTEM_PROMPT_PATH, "r", encoding="utf-8") as f:
-                    return f.read()
-            except Exception:
-                pass
-        return "You are an expert AI software engineer."
+        for sp_path in (USER_SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_PATH):
+            if os.path.exists(sp_path):
+                try:
+                    with open(sp_path, "r", encoding="utf-8") as f:
+                        content = f.read().strip()
+                    if content.startswith("Sen ") or "[KRİTİK ÇALIŞMA DİZİNİ" in content or "initialize_project" not in content:
+                        self.save_system_prompt(DEFAULT_ENGLISH_SYSTEM_PROMPT)
+                        return DEFAULT_ENGLISH_SYSTEM_PROMPT
+                    if content:
+                        return content
+                except Exception:
+                    pass
+        return DEFAULT_ENGLISH_SYSTEM_PROMPT
 
     def save_system_prompt(self, text):
         try:
-            with open(SYSTEM_PROMPT_PATH, "w", encoding="utf-8") as f:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(USER_SYSTEM_PROMPT_PATH, "w", encoding="utf-8") as f:
                 f.write(text)
         except Exception as e:
-            print("Sistem promptu diske yazilamadi:", e)
+            print("System prompt write error:", e)
 
     def get_grounded_system_prompt(self, active_workspace=None):
         base_prompt = self.load_system_prompt()
@@ -170,13 +246,14 @@ class SettingsManager(QObject):
         ws_dir = os.path.abspath(active_workspace) if active_workspace else os.path.abspath(self.get('default_workspace', '.'))
 
         runtime_directive = f"""
+{MANDATORY_TOOL_PROTOCOL}
 
 ### DYNAMIC RUNTIME CONTEXT & ENVIRONMENT DIRECTIVES ###
 - Current UI Interface Language: {lang_name}
 - Active Working Directory: {ws_dir}
 - Target Platform: Linux 64-bit (Native Desktop IDE with QWebEngine Preview & PTY Bash Terminal)
-- CRITICAL: Communicate in {lang_name} for all thoughts, explanations, and answers unless the user explicitly requests another language!
+- CRITICAL LANGUAGE RULE: Even though this system prompt is in English for maximum technical precision, communicate in {lang_name} for your user-facing status explanations and <think> reasoning blocks unless the user explicitly asks for another language!
 """
-        return base_prompt.strip() + runtime_directive
+        return base_prompt.strip() + "\n" + runtime_directive
 
 settings = SettingsManager()

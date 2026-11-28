@@ -5,6 +5,8 @@ from PyQt6.QtWidgets import (
     QProgressBar, QScrollArea, QFrame, QCheckBox
 )
 from PyQt6.QtCore import Qt, pyqtSignal
+from core.i18n import i18n
+from ui.icons import get_svg_icon
 
 class PlanViewWidget(QWidget):
     generate_plan_requested = pyqtSignal()
@@ -20,16 +22,23 @@ class PlanViewWidget(QWidget):
         header = QWidget()
         h_layout = QHBoxLayout(header)
         h_layout.setContentsMargins(0, 0, 0, 0)
+        h_layout.setSpacing(6)
 
-        title_lbl = QLabel("📋 Proje Yol Haritası ve Mimari Plan (plan.md)")
-        title_lbl.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold;")
-        h_layout.addWidget(title_lbl)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(get_svg_icon("plan", color="#38bdf8", size=15).pixmap(15, 15))
+        icon_lbl.setStyleSheet("border:none; background:transparent;")
+        h_layout.addWidget(icon_lbl)
+
+        self.title_lbl = QLabel(i18n.t("plan_title"))
+        self.title_lbl.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold;")
+        h_layout.addWidget(self.title_lbl)
         h_layout.addStretch()
 
-        btn_refresh = QPushButton("🔄 Yenile")
-        btn_refresh.setStyleSheet("background: #27272a; color: #eee; border: 1px solid #333; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
-        btn_refresh.clicked.connect(self.reload_plan)
-        h_layout.addWidget(btn_refresh)
+        self.btn_refresh = QPushButton(f" {i18n.t('plan_btn_refresh')}")
+        self.btn_refresh.setIcon(get_svg_icon("refresh", color="#e2e8f0", size=12))
+        self.btn_refresh.setStyleSheet("background: #27272a; color: #eee; border: 1px solid #333; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
+        self.btn_refresh.clicked.connect(self.reload_plan)
+        h_layout.addWidget(self.btn_refresh)
 
         layout.addWidget(header)
 
@@ -38,7 +47,7 @@ class PlanViewWidget(QWidget):
         pb_layout = QVBoxLayout(prog_box)
         pb_layout.setSpacing(6)
 
-        self.lbl_progress_status = QLabel("İlerleme: %0 Tamamlandı")
+        self.lbl_progress_status = QLabel(i18n.t("plan_progress_none"))
         self.lbl_progress_status.setStyleSheet("color: #a1a1aa; font-size: 11px; font-weight: bold;")
         pb_layout.addWidget(self.lbl_progress_status)
 
@@ -66,6 +75,13 @@ class PlanViewWidget(QWidget):
         self.scroll.setWidget(self.tasks_container)
         layout.addWidget(self.scroll, 1)
 
+        i18n.language_changed.connect(self.retranslate_ui)
+
+    def retranslate_ui(self):
+        self.title_lbl.setText(i18n.t("plan_title"))
+        self.btn_refresh.setText(f" {i18n.t('plan_btn_refresh')}")
+        self.reload_plan()
+
     def set_project_dir(self, p_dir):
         self.current_project_dir = p_dir
         self.reload_plan()
@@ -85,17 +101,15 @@ class PlanViewWidget(QWidget):
             eb_layout = QVBoxLayout(empty_box)
             eb_layout.setSpacing(12)
 
-            empty_lbl = QLabel("📌 Bu projede henüz bir plan.md bulunmuyor.\nProjenizin gereksinimlerini ve mimarisini otomatik listelemek için aşağıdaki butonu kullanabilirsiniz.")
+            empty_lbl = QLabel(i18n.t("plan_empty_desc"))
             empty_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.5;")
             eb_layout.addWidget(empty_lbl)
 
-            btn_make_plan = QPushButton("⚡ AI ile Mimari Yol Haritası ve Plan Oluştur")
+            btn_make_plan = QPushButton(f" {i18n.t('plan_btn_generate')}")
+            btn_make_plan.setIcon(get_svg_icon("zap", color="#ffffff", size=14))
             btn_make_plan.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_make_plan.setStyleSheet("""
-                QPushButton {
-                    background: #2563eb; color: #fff; border-radius: 6px;
-                    padding: 8px 16px; font-size: 12px; font-weight: bold;
-                }
+                QPushButton { background: #2563eb; color: #fff; border-radius: 6px; padding: 8px 16px; font-size: 12px; font-weight: bold; }
                 QPushButton:hover { background: #1d4ed8; }
             """)
             btn_make_plan.clicked.connect(self.generate_plan_requested.emit)
@@ -103,7 +117,7 @@ class PlanViewWidget(QWidget):
 
             self.tasks_layout.insertWidget(0, empty_box)
             self.progress_bar.setValue(0)
-            self.lbl_progress_status.setText("İlerleme: Plan Bulunamadı")
+            self.lbl_progress_status.setText(i18n.t("plan_progress_none"))
             return
 
         try:
@@ -137,17 +151,46 @@ class PlanViewWidget(QWidget):
                     cb = QCheckBox(task_text)
                     cb.setChecked(is_done)
                     cb.setStyleSheet(f"QCheckBox {{ color: {'#94a3b8' if is_done else '#f1f5f9'}; font-size: 12px; {'text-decoration: line-through;' if is_done else ''} }}")
+                    cb.toggled.connect(lambda checked, t_txt=task_text: self._on_task_toggled(t_txt, checked))
                     self.tasks_layout.insertWidget(self.tasks_layout.count() - 1, cb)
 
             if total_tasks > 0:
                 percent = int((completed_tasks / total_tasks) * 100)
                 self.progress_bar.setValue(percent)
-                self.lbl_progress_status.setText(f"İlerleme: %{percent} Tamamlandı ({completed_tasks}/{total_tasks} Görev)")
+                status_text = (
+                    i18n.t("plan_progress_status")
+                    .replace("{percent}", str(percent))
+                    .replace("{done}", str(completed_tasks))
+                    .replace("{total}", str(total_tasks))
+                )
+                self.lbl_progress_status.setText(status_text)
             else:
                 self.progress_bar.setValue(100)
-                self.lbl_progress_status.setText("İlerleme: Tamamlandı")
+                self.lbl_progress_status.setText(i18n.t("plan_progress_complete"))
 
         except Exception as e:
-            err_lbl = QLabel(f"Plan okunurken hata oluştu: {str(e)}")
+            err_lbl = QLabel(f"Error reading plan: {str(e)}")
             err_lbl.setStyleSheet("color: #ef4444; font-size: 11px;")
             self.tasks_layout.insertWidget(0, err_lbl)
+
+    def _on_task_toggled(self, task_text, checked):
+        if not self.current_project_dir:
+            return
+        plan_path = os.path.join(self.current_project_dir, "plan.md")
+        if not os.path.exists(plan_path):
+            return
+        try:
+            with open(plan_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            new_lines = []
+            for l in lines:
+                if l.strip().startswith("- [") and task_text in l:
+                    prefix = "- [x] " if checked else "- [ ] "
+                    new_lines.append(re.sub(r'^(\s*)- \[[ xX]\]\s*', rf'\1{prefix}', l))
+                else:
+                    new_lines.append(l)
+            with open(plan_path, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+            self.reload_plan()
+        except Exception:
+            pass

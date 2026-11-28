@@ -1,14 +1,472 @@
+import os
 import json
 import time
+import base64
 import requests
 from core.settings_manager import settings
 
+AGENT_TOOLS_SCHEMA = [
+    {
+        "type": "function",
+        "function": {
+            "name": "initialize_project",
+            "description": "Creates and initializes a dedicated, logically named project directory based on the project's type and subject (e.g., 'neon-tetris-arcade', 'ham-radio-transceiver', 'esp32-sensor-hub'). Call this FIRST when starting a new project or when the current folder has a generic/temporary name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name": {"type": "string", "description": "Clean, descriptive English kebab-case folder name (e.g., 'neon-tetris-arcade', 'amateur-radio-portal')"},
+                    "project_type": {"type": "string", "enum": ["web", "react", "php", "python", "c_cpp", "arduino", "rust", "go"], "description": "Target technology/language category"},
+                    "title": {"type": "string", "description": "Human-readable project title"}
+                },
+                "required": ["project_name", "project_type"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_file",
+            "description": "Creates a new file or overwrites an existing file in the project directory. Always output file_path first, then content.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Relative file path (e.g., plan.md, index.html, css/style.css, js/main.js, main.py)"},
+                    "content": {"type": "string", "description": "Complete and unabridged source code of the file"}
+                },
+                "required": ["file_path", "content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Surgically replaces a specific code block in an existing file (Live Red/Green Diff).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Relative path of the file to edit"},
+                    "search_string": {"type": "string", "description": "Exact existing code block to search for (without line numbers)"},
+                    "replace_string": {"type": "string", "description": "New code block to replace it with"}
+                },
+                "required": ["file_path", "search_string", "replace_string"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Reads the content of a file in the project.",
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string", "description": "File path to read"}},
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_media_file",
+            "description": "Inspects an image (.png, .jpg, .webp, .svg), audio (.wav, .mp3), or video (.mp4, .webm) file in the project tree. Extracts resolution, dominant HEX color palette, audio frequency/duration, or video keyframes, and attaches the visual frames directly to your Vision input so you can see what the media looks like.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Relative path to the image, audio, or video file (e.g., 'assets/images/hero.jpg', 'assets/audio/morse.wav')"}
+                },
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Deletes an obsolete or temporary file from the project.",
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string", "description": "File path to delete"}},
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_file",
+            "description": "Renames or moves a file to a new path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "old_path": {"type": "string", "description": "Current file path"},
+                    "new_path": {"type": "string", "description": "New file path"}
+                },
+                "required": ["old_path", "new_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "copy_file",
+            "description": "Copies a file to a new path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_path": {"type": "string", "description": "Source file path"},
+                    "dest_path": {"type": "string", "description": "Destination file path"}
+                },
+                "required": ["source_path", "dest_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "Lists all files and their byte sizes in the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {"sub_dir": {"type": "string", "description": "Subdirectory (default: '.')"}}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Searches for text or regex patterns across all project files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search text or regex pattern"},
+                    "is_regex": {"type": "boolean", "description": "True if regex"}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "download_google_font",
+            "description": "Downloads a Google Font (.woff2 and CSS) directly into the project tree (assets/fonts/) and links it in index.html.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "font_name": {"type": "string", "description": "Font family name (e.g., 'Orbitron', 'Rajdhani', 'Inter', 'Poppins', 'JetBrains Mono')"},
+                    "weights": {"type": "string", "description": "Font weights (default: '400;500;600;700')"}
+                },
+                "required": ["font_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_and_download_image",
+            "description": "Searches and downloads a relevant real image/photo from the internet directly into the project file tree (e.g., assets/images/hero.jpg) and attaches it to your Vision input.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Image search query (e.g., 'amateur radio transceiver', 'antenna tower', 'cyberpunk city')"},
+                    "save_path": {"type": "string", "description": "Relative save path (e.g., 'assets/images/radio.jpg')"},
+                    "width": {"type": "integer", "description": "Width (default: 800)"},
+                    "height": {"type": "integer", "description": "Height (default: 500)"}
+                },
+                "required": ["query", "save_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_and_download_sound",
+            "description": "Synthesizes or downloads a real .wav sound effect or signal directly into the project tree (e.g., assets/audio/morse.wav).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Sound type ('morse_cq', 'radio_static', 'laser', 'success', 'alarm', 'click', 'sonar')"},
+                    "save_path": {"type": "string", "description": "Relative save path (e.g., 'assets/audio/morse.wav')"},
+                    "sound_type": {"type": "string", "description": "Category"},
+                    "duration_sec": {"type": "number", "description": "Duration in seconds (e.g., 1.5)"}
+                },
+                "required": ["query", "save_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "download_file_from_url",
+            "description": "Downloads any file (JS, CSS, JSON, SVG, PNG, Audio, Font) from an HTTP/HTTPS URL into the project tree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full HTTP/HTTPS URL"},
+                    "save_path": {"type": "string", "description": "Target relative path in project"}
+                },
+                "required": ["url", "save_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_cdn_library",
+            "description": "Injects popular CDN libraries (tailwind, three.js, gsap, anime.js, chart.js, font-awesome, lucide, howler, confetti, axios, leaflet, sweetalert2) into index.html.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "library_name": {"type": "string", "description": "Library name or CDN URL"}
+                },
+                "required": ["library_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Searches the web (DuckDuckGo & CDNJS) for libraries, code snippets, or technical documentation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "search_type": {"type": "string", "enum": ["general", "library", "code", "docs"]}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_web_doc",
+            "description": "Fetches and reads a web page, API documentation, or raw source code from a URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "Target URL"}},
+                "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_preview_dom",
+            "description": "Audits the Live Preview DOM structure (buttons, inputs, images, canvas, and broken local links).",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "simulate_ui_interaction",
+            "description": "Simulates user interaction (click, input, submit, inspect) on the Live Preview DOM.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["click", "input", "submit", "inspect"]},
+                    "selector": {"type": "string", "description": "CSS selector"},
+                    "value": {"type": "string", "description": "Input value"}
+                },
+                "required": ["action", "selector"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_errors",
+            "description": "Checks all syntax, runtime, and broken link errors across the project.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_project_completeness",
+            "description": "Audits project completeness (0-100 score), checking entry points, broken links, empty files, and syntax.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "resolve_missing_assets_and_icons",
+            "description": "Scans and automatically repairs missing images and broken local media references.",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["scan", "fix"]}},
+                "required": ["action"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_workspace_files",
+            "description": "Cleans empty 0-byte ghost files and temporary scratchpad/draft files from the project tree.",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["clean", "audit"]}}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_command",
+            "description": "Executes a Bash command directly in the project root directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "Bash command to run"}},
+                "required": ["command"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_package",
+            "description": "Installs a package using pip, npm, cargo, or arduino-cli.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "package_name": {"type": "string", "description": "Package name"},
+                    "manager": {"type": "string", "enum": ["pip", "npm", "cargo", "arduino"]}
+                },
+                "required": ["package_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_syntax_check",
+            "description": "Runs static syntax and compiler verification on a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string", "description": "File to check"}},
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_compilers",
+            "description": "Lists installed system compilers (gcc, python3, rustc, arduino-cli, pio, ffmpeg) and connected USB/Serial hardware ports.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_operation",
+            "description": "Executes Git version control operations (init, status, diff, commit).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["init", "status", "diff", "commit"]},
+                    "message": {"type": "string", "description": "Commit message"}
+                },
+                "required": ["action"]
+            }
+        }
+    }
+]
+
+
 class LLMClient:
+    @staticmethod
+    def _encode_image_to_base64_url(img_path, max_dim=1024):
+        """QImage kullanarak görseli yeniden boyutlandırır ve OpenAI Vision uyumlu data:image/jpeg;base64 üretir."""
+        try:
+            from PyQt6.QtGui import QImage
+            from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, Qt
+            img = QImage(img_path)
+            if img.isNull():
+                return None
+            if img.width() > max_dim or img.height() > max_dim:
+                img = img.scaled(max_dim, max_dim, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            img.save(buf, "JPEG", 85)
+            b64 = bytes(ba.toBase64()).decode("ascii")
+            return f"data:image/jpeg;base64,{b64}"
+        except Exception:
+            try:
+                with open(img_path, "rb") as bf:
+                    b64 = base64.b64encode(bf.read()).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+            except Exception:
+                return None
+
+    @staticmethod
+    def _inject_multimodal_attachments(full_messages, attachments):
+        """Eklenen metin, görsel (.png/.jpg), ses (.wav) ve video karelerini OpenAI Vision formatında mesaja ekler."""
+        target_msg = None
+        for m in reversed(full_messages):
+            if m.get("role") == "user":
+                target_msg = m
+                break
+        if target_msg is None:
+            return
+
+        orig_text = str(target_msg.get("content", ""))
+        text_supplements = []
+        image_parts = []
+
+        for att_path in attachments:
+            if not att_path or not os.path.exists(att_path):
+                continue
+            ext = os.path.splitext(att_path)[1].lower()
+            fname = os.path.basename(att_path)
+
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+                data_url = LLMClient._encode_image_to_base64_url(att_path)
+                if data_url:
+                    image_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": data_url}
+                    })
+                    text_supplements.append(f"[👁️ Attached Visual Image for Vision Inspection: {fname}]")
+            elif ext in (".wav", ".mp3", ".ogg"):
+                text_supplements.append(f"[🎧 Attached Audio File: {fname} ({os.path.getsize(att_path)} bytes)]")
+            else:
+                try:
+                    with open(att_path, "r", encoding="utf-8", errors="replace") as af:
+                        text_supplements.append(f"\n--- [Attached File: {fname}] ---\n{af.read(8000)}\n")
+                except Exception:
+                    pass
+
+        combined_text = orig_text + ("\n\n" + "\n".join(text_supplements) if text_supplements else "")
+        if image_parts:
+            target_msg["content"] = [{"type": "text", "text": combined_text}] + image_parts
+        else:
+            target_msg["content"] = combined_text
+
+    @staticmethod
+    def _flatten_multimodal_messages(messages_list):
+        """Model Vision desteklemiyorsa (HTTP 400), içerik dizilerini düz metne çevirir."""
+        flattened = []
+        for m in messages_list:
+            mc = dict(m)
+            cnt = mc.get("content")
+            if isinstance(cnt, list):
+                txt_blocks = [p.get("text", "") for p in cnt if isinstance(p, dict) and p.get("type") == "text"]
+                mc["content"] = "\n".join(txt_blocks)
+            flattened.append(mc)
+        return flattened
+
     @staticmethod
     def stream_chat(messages, system_prompt=None, attachments=None):
         endpoint = settings.get_active_endpoint().rstrip("/")
         model = settings.get_active_model()
-        temperature = float(settings.get("temperature", 0.7))
 
         if not endpoint.endswith("/chat/completions"):
             if not endpoint.endswith("/v1"):
@@ -22,44 +480,90 @@ class LLMClient:
         for msg in messages:
             full_messages.append(dict(msg))
 
-        if attachments and full_messages and full_messages[-1]["role"] == "user":
-            attached_context = "\n\n--- [Eklenen Dosyalar] ---\n"
-            for att_path in attachments:
-                try:
-                    with open(att_path, "r", encoding="utf-8", errors="replace") as af:
-                        attached_context += f"\nDosya: {att_path}\nİçerik:\n{af.read(4000)}\n"
-                except Exception:
-                    pass
-            full_messages[-1]["content"] += attached_context
+        if attachments and full_messages:
+            LLMClient._inject_multimodal_attachments(full_messages, attachments)
 
         headers = {
             "Content-Type": "application/json; charset=utf-8",
             "Authorization": "Bearer sk-local"
         }
 
-        payload = {
-            "model": model,
-            "messages": full_messages,
-            "temperature": temperature,
-            "max_tokens": int(settings.get("max_tokens", 8192)),
-            "stream": True
-        }
-
-        payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        tool_mode = settings.get("tool_call_mode", "native")
+        if tool_mode == "hybrid":
+            hybrid_msgs = []
+            for m in full_messages:
+                if m.get("role") == "tool":
+                    hybrid_msgs.append({"role": "user", "content": f"[TOOL RESULT ({m.get('name')})]: {m.get('content')}"})
+                elif m.get("role") == "assistant" and "tool_calls" in m:
+                    mc = dict(m)
+                    mc.pop("tool_calls", None)
+                    if not mc.get("content"):
+                        mc["content"] = "Tool call executed."
+                    hybrid_msgs.append(mc)
+                else:
+                    hybrid_msgs.append(m)
+            payload = {
+                "model": model,
+                "messages": hybrid_msgs,
+                "stream": True
+            }
+        else:
+            payload = {
+                "model": model,
+                "messages": full_messages,
+                "tools": AGENT_TOOLS_SCHEMA,
+                "stream": True
+            }
 
         start_time = time.time()
         token_count = 0
         in_think_block = False
-        native_tool_name = None
+        tool_call_states = {}
+
+        yield ("status", "⏳ Model promptu okuyor & analiz ediyor...")
 
         try:
             response = requests.post(
                 endpoint,
                 headers=headers,
-                data=payload_bytes,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 stream=True,
-                timeout=(10, 240)
+                timeout=(10, 600)
             )
+
+            if response.status_code == 400:
+                has_multimodal = any(isinstance(m.get("content"), list) for m in payload.get("messages", []))
+                if has_multimodal:
+                    payload["messages"] = LLMClient._flatten_multimodal_messages(payload["messages"])
+                    response = requests.post(
+                        endpoint,
+                        headers=headers,
+                        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stream=True,
+                        timeout=(10, 600)
+                    )
+                if response.status_code == 400 and "tools" in payload:
+                    payload.pop("tools", None)
+                    fallback_msgs = []
+                    for m in LLMClient._flatten_multimodal_messages(full_messages):
+                        if m.get("role") == "tool":
+                            fallback_msgs.append({"role": "user", "content": f"[TOOL RESULT ({m.get('name')})]: {m.get('content')}"})
+                        elif m.get("role") == "assistant" and "tool_calls" in m:
+                            mc = dict(m)
+                            mc.pop("tool_calls", None)
+                            if not mc.get("content"):
+                                mc["content"] = "Tool call executed."
+                            fallback_msgs.append(mc)
+                        else:
+                            fallback_msgs.append(m)
+                    payload["messages"] = fallback_msgs
+                    response = requests.post(
+                        endpoint,
+                        headers=headers,
+                        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stream=True,
+                        timeout=(10, 600)
+                    )
 
             if response.status_code != 200:
                 err_text = response.content.decode("utf-8", errors="replace")[:300]
@@ -70,18 +574,11 @@ class LLMClient:
                 if not line_bytes:
                     continue
 
-                try:
-                    line = line_bytes.decode("utf-8", errors="replace").strip()
-                except Exception:
-                    continue
-
+                line = line_bytes.decode("utf-8", errors="replace").strip()
                 if line.startswith("data: "):
                     line = line[6:]
 
                 if line == "[DONE]":
-                    if native_tool_name:
-                        yield ("chunk", "[/TOOL]")
-                        native_tool_name = None
                     break
 
                 try:
@@ -92,49 +589,52 @@ class LLMClient:
 
                     delta = choices[0].get("delta", {})
 
-                    # 1. Reasoning / Düşünce içeriği
-                    reasoning = delta.get("reasoning_content")
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if reasoning:
                         token_count += 1
                         yield ("thought", reasoning)
 
-                    # 2. OpenAI Native tool_calls desteği (LM Studio / Ollama native fonksiyon çağrısı)
                     tool_calls = delta.get("tool_calls")
                     if tool_calls and isinstance(tool_calls, list):
                         for tc in tool_calls:
-                            fn = tc.get("function", {})
-                            fn_name = fn.get("name")
-                            fn_args = fn.get("arguments", "")
-                            if fn_name and fn_name != native_tool_name:
-                                if native_tool_name:
-                                    yield ("chunk", "[/TOOL]\n")
-                                native_tool_name = fn_name
-                                yield ("chunk", f"\n[TOOL: {native_tool_name}]")
-                            if fn_args:
-                                token_count += 1
-                                yield ("chunk", fn_args)
+                            tc_idx = tc.get("index", 0)
+                            if tc_idx not in tool_call_states:
+                                tool_call_states[tc_idx] = {
+                                    "id": tc.get("id") or f"call_{tc_idx}_{int(time.time()*1000)%100000}",
+                                    "name": "",
+                                    "args": ""
+                                }
+                            if tc.get("id"):
+                                tool_call_states[tc_idx]["id"] = tc.get("id")
 
-                    # 3. Normal içerik akışı
+                            fn = tc.get("function", {})
+                            if fn.get("name"):
+                                tool_call_states[tc_idx]["name"] = fn.get("name")
+                            if fn.get("arguments"):
+                                arg_chunk = fn.get("arguments")
+                                tool_call_states[tc_idx]["args"] += arg_chunk
+                                token_count += max(1, len(arg_chunk) // 4)
+                                yield ("tool_delta", (
+                                    tool_call_states[tc_idx]["name"],
+                                    arg_chunk,
+                                    tool_call_states[tc_idx]["args"],
+                                    tc_idx
+                                ))
+
                     content = delta.get("content")
                     if content:
                         token_count += 1
-
                         if "<think>" in content:
                             in_think_block = True
                             parts = content.split("<think>")
-                            if parts[0]:
-                                yield ("chunk", parts[0])
-                            if len(parts) > 1 and parts[1]:
-                                yield ("thought", parts[1])
+                            if parts[0]: yield ("chunk", parts[0])
+                            if len(parts) > 1 and parts[1]: yield ("thought", parts[1])
                             continue
-
                         if "</think>" in content:
                             in_think_block = False
                             parts = content.split("</think>")
-                            if parts[0]:
-                                yield ("thought", parts[0])
-                            if len(parts) > 1 and parts[1]:
-                                yield ("chunk", parts[1])
+                            if parts[0]: yield ("thought", parts[0])
+                            if len(parts) > 1 and parts[1]: yield ("chunk", parts[1])
                             continue
 
                         if in_think_block:
@@ -149,7 +649,11 @@ class LLMClient:
                 except Exception:
                     continue
 
+            for idx, tdata in sorted(tool_call_states.items()):
+                if tdata.get("name"):
+                    yield ("tool_call_completed", (tdata["id"], tdata["name"], tdata["args"], idx))
+
         except requests.exceptions.ConnectionError:
-            yield ("error", f"❌ Sunucuya bağlanılamadı: {endpoint}\nLütfen yerel model sunucunuzun açık olduğundan emin olun.")
+            yield ("error", f"❌ Sunucuya bağlanılamadı: {endpoint}\nModel sunucunuzun (LM Studio / Ollama / vLLM) çalıştığından emin olun.")
         except Exception as e:
             yield ("error", f"İletişim Hatası: {str(e)}")

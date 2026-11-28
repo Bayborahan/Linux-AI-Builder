@@ -1,4 +1,5 @@
 import os
+import shutil
 
 class ProjectRunner:
     @staticmethod
@@ -12,11 +13,30 @@ class ProjectRunner:
 
         files = os.listdir(project_dir)
 
-        # 1. Rust Projesi (Cargo.toml)
+        # 1. Arduino / ESP32 / PlatformIO Projeleri (platformio.ini veya .ino)
+        if "platformio.ini" in files:
+            if shutil.which("pio"):
+                return "terminal", "pio run"
+            return "terminal", "echo '⚠️ PlatformIO (pio) kurulu değil. Kurmak için: pip install platformio'"
+
+        ino_files = [f for f in files if f.endswith(".ino")]
+        if ino_files:
+            sketch = ino_files[0]
+            if shutil.which("arduino-cli"):
+                return "terminal", f"arduino-cli compile --fqbn arduino:avr:uno \"{project_dir}\""
+            elif shutil.which("pio"):
+                return "terminal", "pio run"
+            return "terminal", f"echo '🔌 Arduino Sketch ({sketch}) sentaks denetimi yapılıyor...' && g++ -x c++ -fsyntax-only \"{sketch}\""
+
+        # 2. Rust Projesi (Cargo.toml)
         if "Cargo.toml" in files:
             return "terminal", "cargo run"
 
-        # 2. C / C++ Projesi (Makefile veya main.c / main.cpp)
+        # 3. Go Projesi (go.mod veya main.go)
+        if "go.mod" in files or "main.go" in files:
+            return "terminal", "go run ."
+
+        # 4. C / C++ Projesi (Makefile veya main.c / main.cpp)
         if "Makefile" in files:
             return "terminal", "make && ./app"
         if "main.cpp" in files:
@@ -24,17 +44,17 @@ class ProjectRunner:
         if "main.c" in files:
             return "terminal", "gcc main.c -o app && ./app"
 
-        # 3. Python Projesi (main.py, app.py)
+        # 5. Python Projesi (main.py, app.py)
         if "main.py" in files:
             return "terminal", "python3 main.py"
         if "app.py" in files:
             return "terminal", "python3 app.py"
 
-        # 4. Node / npm Projesi (package.json)
+        # 6. Node / npm Projesi (package.json)
         if "package.json" in files:
             return "preview", "__RELOAD_PREVIEW__"
 
-        # 5. Web Projeleri (HTML / PHP / React)
+        # 7. Web Projeleri (HTML / PHP / React)
         if any(f.endswith((".html", ".php", ".tsx", ".jsx")) for f in files):
             return "preview", "__RELOAD_PREVIEW__"
 

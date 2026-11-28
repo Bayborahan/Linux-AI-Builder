@@ -1,10 +1,13 @@
-name: "Release & Package Linux Qt6 App"
+name: "Release & Package Linux AI Builder (.deb, .rpm, .tar.gz)"
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-linux-app:
@@ -13,24 +16,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Determine Release Version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="1.0.0"
+          fi
+          CLEAN_VER=$(echo "$RAW_VER" | sed 's/[^0-9.]//g')
+          [ -z "$CLEAN_VER" ] && CLEAN_VER="1.0.0"
+          echo "app_version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Detected Version: ${CLEAN_VER}"
+
       - name: Set up Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
           cache: 'pip'
 
-      - name: Install Linux System Dependencies
+      - name: Install Linux System & Packaging Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libgl1-mesa-dev \
             libxkbcommon-x11-0 \
+            libxcb-cursor0 \
             libegl1 \
             libdbus-1-3 \
             libfontconfig1 \
             libnss3 \
             libasound2 \
-            binutils
+            binutils \
+            rpm
 
       - name: Install Python Dependencies
         run: |
@@ -41,22 +59,132 @@ jobs:
       - name: Build Standalone Binary with PyInstaller
         run: |
           pyinstaller --noconfirm --onedir --windowed \
-            --name "AI-Builder-Native-IDE" \
+            --name "Linux-AI-Builder" \
+            --hidden-import "PyQt6.Qsci" \
+            --hidden-import "PyQt6.QtSvg" \
             --add-data "lang:lang" \
+            --add-data "assets:assets" \
             --add-data "system_prompt.txt:." \
             main.py
 
-      - name: Compress Artifact
+      - name: Prepare Shared Desktop Entry
         run: |
-          tar -czvf AI-Builder-Native-IDE-linux-x64.tar.gz -C dist/ AI-Builder-Native-IDE
+          mkdir -p packaging
+          cat << 'DESKTOP' > packaging/linux-ai-builder.desktop
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Linux AI Builder
+          GenericName=Local AI Vibe Coding IDE
+          Comment=Autonomous Local LLM Vibe Coding IDE for Linux
+          Exec=/usr/bin/linux-ai-builder
+          Icon=linux-ai-builder
+          Terminal=false
+          Categories=Development;IDE;
+          StartupWMClass=linux-ai-builder
+          DESKTOP
+
+      - name: Build Portable .tar.gz Archive
+        run: |
+          mkdir -p release_artifacts
+          tar -czvf "release_artifacts/Linux-AI-Builder-${{ steps.version.outputs.app_version }}-linux-x64.tar.gz" \
+            -C dist/ Linux-AI-Builder
+
+      - name: Build Debian/Ubuntu (.deb) Package
+        run: |
+          VER="${{ steps.version.outputs.app_version }}"
+          PKG_DIR="build_deb/linux-ai-builder_${VER}_amd64"
+          mkdir -p "${PKG_DIR}/DEBIAN"
+          mkdir -p "${PKG_DIR}/opt/linux-ai-builder"
+          mkdir -p "${PKG_DIR}/usr/bin"
+          mkdir -p "${PKG_DIR}/usr/share/applications"
+          mkdir -p "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps"
+
+          cp -r dist/Linux-AI-Builder/* "${PKG_DIR}/opt/linux-ai-builder/"
+          ln -s /opt/linux-ai-builder/Linux-AI-Builder "${PKG_DIR}/usr/bin/linux-ai-builder"
+          cp packaging/linux-ai-builder.desktop "${PKG_DIR}/usr/share/applications/"
+          cp assets/logo.svg "${PKG_DIR}/usr/share/icons/hicolor/scalable/apps/linux-ai-builder.svg"
+
+          cat << CONTROL > "${PKG_DIR}/DEBIAN/control"
+          Package: linux-ai-builder
+          Version: ${VER}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: libgl1, libxkbcommon-x11-0, libxcb-cursor0, libegl1, libdbus-1-3, libfontconfig1, libnss3, libasound2
+          Maintainer: Bayborahan
+          Description: Local LLM-powered autonomous Native Linux IDE
+           Linux AI Builder connects to local LLM servers (LM Studio, Ollama,
+           vLLM, llama.cpp) for multi-language autonomous vibe coding with live
+           streaming QScintilla editing, surgical diffs, and live preview.
+          CONTROL
+
+          dpkg-deb --build "${PKG_DIR}" "release_artifacts/linux-ai-builder_${VER}_amd64.deb"
+
+      - name: Build Fedora/RHEL/openSUSE (.rpm) Package
+        run: |
+          VER="${{ steps.version.outputs.app_version }}"
+          RPM_ROOT="$(pwd)/build_rpm"
+          mkdir -p "${RPM_ROOT}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+          cat << SPEC > "${RPM_ROOT}/SPECS/linux-ai-builder.spec"
+          %global debug_package %{nil}
+          %define __strip /bin/true
+          AutoReqProv: no
+
+          Name:           linux-ai-builder
+          Version:        ${VER}
+          Release:        1
+          Summary:        Local LLM-powered autonomous Native Linux IDE
+          License:        MIT
+          BuildArch:      x86_64
+
+          %description
+          Linux AI Builder connects to local LLM servers (LM Studio, Ollama,
+          vLLM, llama.cpp) for multi-language autonomous vibe coding with live
+          streaming QScintilla editing, surgical diffs, and live preview.
+
+          %install
+          mkdir -p %{buildroot}/opt/linux-ai-builder
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+          cp -r $(pwd)/dist/Linux-AI-Builder/* %{buildroot}/opt/linux-ai-builder/
+          ln -s /opt/linux-ai-builder/Linux-AI-Builder %{buildroot}/usr/bin/linux-ai-builder
+          cp $(pwd)/packaging/linux-ai-builder.desktop %{buildroot}/usr/share/applications/
+          cp $(pwd)/assets/logo.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/linux-ai-builder.svg
+
+          %files
+          /opt/linux-ai-builder
+          /usr/bin/linux-ai-builder
+          /usr/share/applications/linux-ai-builder.desktop
+          /usr/share/icons/hicolor/scalable/apps/linux-ai-builder.svg
+          SPEC
+
+          rpmbuild --define "_topdir ${RPM_ROOT}" -bb "${RPM_ROOT}/SPECS/linux-ai-builder.spec"
+          cp "${RPM_ROOT}/RPMS/x86_64/"*.rpm release_artifacts/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ai-builder-packages
+          path: release_artifacts/*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: AI-Builder-Native-IDE-linux-x64.tar.gz
+          files: release_artifacts/*
           draft: false
           prerelease: false
-          body: "AI Builder Native Linux IDE (PyQt6 + QScintilla + QWebEngine)."
+          generate_release_notes: true
+          body: |
+            ## Linux AI Builder (${{ github.ref_name }})
+            Native Linux Vibe Coding IDE powered by **PyQt6 + QScintilla + QWebEngine + PTY Bash**.
+
+            ### Downloads
+            - **Debian / Ubuntu / Linux Mint:** `linux-ai-builder_*_amd64.deb`
+            - **Fedora / RHEL / openSUSE:** `linux-ai-builder-*.x86_64.rpm`
+            - **Portable Linux Archive:** `Linux-AI-Builder-*-linux-x64.tar.gz`
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -27,7 +27,7 @@ class SegmentedTabs(QWidget):
 
         self.buttons = []
         for idx, (icon_name, lang_key) in enumerate(self.tab_keys):
-            btn = QPushButton(i18n.t(lang_key))
+            btn = QPushButton(i18n.t(lang_key).replace("&", "&&"))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setIcon(get_svg_icon(icon_name, color="#94a3b8", size=15))
@@ -47,7 +47,7 @@ class SegmentedTabs(QWidget):
 
     def retranslate_ui(self):
         for idx, (_, lang_key) in enumerate(self.tab_keys):
-            self.buttons[idx].setText(i18n.t(lang_key))
+            self.buttons[idx].setText(i18n.t(lang_key).replace("&", "&&"))
 
     def _on_btn_clicked(self, idx):
         self._update_icon_colors(idx)

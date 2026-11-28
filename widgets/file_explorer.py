@@ -24,23 +24,19 @@ class FileExplorerWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         
         last_proj = settings.get("last_project_path", "")
-        if last_proj and os.path.exists(last_proj):
-            self.current_project_dir = os.path.abspath(last_proj)
-        else:
-            self.current_project_dir = ""
+        self.current_project_dir = os.path.abspath(last_proj) if (last_proj and os.path.exists(last_proj)) else ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # 1. Başlık & Araç Butonları (2 SATIRLI DÜZEN - Daraltmayı engellemez)
-        header = QWidget()
+        self.header = QWidget()
+        header = self.header
         header.setStyleSheet("background-color: #252526; border-bottom: 1px solid #333333;")
         header_vlayout = QVBoxLayout(header)
         header_vlayout.setContentsMargins(6, 6, 6, 6)
         header_vlayout.setSpacing(4)
 
-        # 1. Satır: Proje / Çalışma Alanı Adı
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(4)
@@ -50,18 +46,17 @@ class FileExplorerWidget(QWidget):
         top_row.addWidget(self.title_lbl, 1)
         header_vlayout.addLayout(top_row)
 
-        # 2. Satır: Araç İkonları (Kompakt ve dar alana uyumlu)
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 0, 0, 0)
         tools_row.setSpacing(2)
 
-        self.btn_new_file = self._create_tool_btn("file_plus", "Yeni Dosya", self.create_new_file)
-        self.btn_new_folder = self._create_tool_btn("folder_plus", "Yeni Klasör", self.create_new_folder)
-        self.btn_open_project = self._create_tool_btn("folder_open", "Klasör Aç", self.open_project_folder)
-        self.btn_new_project = self._create_tool_btn("folder_new", "Yeni Proje", self.new_project)
-        self.btn_clean = self._create_tool_btn("sparkles", "Temizle", self.clean_workspace)
-        self.btn_zip = self._create_tool_btn("zip", "ZIP İndir", self.export_project_zip)
-        self.btn_close_proj = self._create_tool_btn("x", "Projeyi Kapat", self.close_current_project)
+        self.btn_new_file = self._create_tool_btn("file_plus", "tool_new_file", self.create_new_file)
+        self.btn_new_folder = self._create_tool_btn("folder_plus", "tool_new_folder", self.create_new_folder)
+        self.btn_open_project = self._create_tool_btn("folder_open", "tool_open_folder", self.open_project_folder)
+        self.btn_new_project = self._create_tool_btn("folder_new", "tool_new_project", self.new_project)
+        self.btn_clean = self._create_tool_btn("sparkles", "tool_clean", self.clean_workspace)
+        self.btn_zip = self._create_tool_btn("zip", "tool_zip", self.export_project_zip)
+        self.btn_close_proj = self._create_tool_btn("x", "tool_close_proj", self.close_current_project)
 
         for btn in [self.btn_new_file, self.btn_new_folder, self.btn_open_project, self.btn_new_project, self.btn_clean, self.btn_zip, self.btn_close_proj]:
             tools_row.addWidget(btn)
@@ -70,8 +65,8 @@ class FileExplorerWidget(QWidget):
         header_vlayout.addLayout(tools_row)
         layout.addWidget(header)
 
-        # 2. Filtreleme Alanı
-        filter_bar = QWidget()
+        self.filter_bar = QWidget()
+        filter_bar = self.filter_bar
         filter_bar.setFixedHeight(30)
         filter_bar.setStyleSheet("background-color: #1e1e1e; border-bottom: 1px solid #2e2e30; padding: 2px 4px;")
         fb_layout = QHBoxLayout(filter_bar)
@@ -89,7 +84,6 @@ class FileExplorerWidget(QWidget):
         fb_layout.addWidget(self.txt_filter, 1)
         layout.addWidget(filter_bar)
 
-        # 3. Dosya Ağacı
         self.file_model = QFileSystemModel()
         self.tree_view = QTreeView()
         self.tree_view.setModel(self.file_model)
@@ -106,12 +100,36 @@ class FileExplorerWidget(QWidget):
         if self.current_project_dir:
             self.set_root_directory(self.current_project_dir, trigger_sync=True)
 
-    def _create_tool_btn(self, icon_name, tooltip, callback):
+        i18n.language_changed.connect(self.retranslate_ui)
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        h_bg = "#ffffff" if is_light else "#252526"
+        f_bg = "#f8fafc" if is_light else "#1e1e1e"
+        b_col = "#cbd5e1" if is_light else "#333333"
+        t_col = "#0f172a" if is_light else "#e2e8f0"
+        self.header.setStyleSheet(f"background-color: {h_bg}; border-bottom: 1px solid {b_col};")
+        self.filter_bar.setStyleSheet(f"background-color: {f_bg}; border-bottom: 1px solid {b_col}; padding: 2px 4px;")
+        self.txt_filter.setStyleSheet(f"background: transparent; border: none; color: {t_col}; font-size: 11px;")
+
+    def retranslate_ui(self):
+        if not self.current_project_dir:
+            self.title_lbl.setText(i18n.t("workspace_title"))
+        self.txt_filter.setPlaceholderText(i18n.t("filter_files"))
+        self.btn_new_file.setToolTip(i18n.t("tool_new_file"))
+        self.btn_new_folder.setToolTip(i18n.t("tool_new_folder"))
+        self.btn_open_project.setToolTip(i18n.t("tool_open_folder"))
+        self.btn_new_project.setToolTip(i18n.t("tool_new_project"))
+        self.btn_clean.setToolTip(i18n.t("tool_clean"))
+        self.btn_zip.setToolTip(i18n.t("tool_zip"))
+        self.btn_close_proj.setToolTip(i18n.t("tool_close_proj"))
+
+    def _create_tool_btn(self, icon_name, tooltip_key, callback):
         btn = QPushButton()
         btn.setFixedSize(22, 22)
         btn.setIcon(get_svg_icon(icon_name, color="#a1a1aa", size=13))
         btn.setIconSize(QSize(13, 13))
-        btn.setToolTip(tooltip)
+        btn.setToolTip(i18n.t(tooltip_key))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; } QPushButton:hover { background: #323233; }")
         btn.clicked.connect(callback)
@@ -122,11 +140,9 @@ class FileExplorerWidget(QWidget):
             self.current_project_dir = os.path.abspath(dir_path)
             self.file_model.setRootPath(self.current_project_dir)
             self.tree_view.setRootIndex(self.file_model.index(self.current_project_dir))
-            
             settings.set("last_project_path", self.current_project_dir)
             proj_name = os.path.basename(self.current_project_dir)
             self.title_lbl.setText(f"📁 {proj_name.upper()}")
-
             if trigger_sync:
                 self.project_opened_signal.emit(self.current_project_dir)
 
@@ -164,15 +180,15 @@ class FileExplorerWidget(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { background-color: #252526; border: 1px solid #383838; padding: 4px; color: #e2e8f0; font-size: 12px; } QMenu::item:selected { background-color: #3b82f6; border-radius: 4px; }")
 
-        act_new_file = menu.addAction(get_svg_icon("file_plus", color="#e2e8f0"), "Yeni Dosya...")
-        act_new_folder = menu.addAction(get_svg_icon("folder_plus", color="#e2e8f0"), "Yeni Klasör...")
+        act_new_file = menu.addAction(get_svg_icon("file_plus", color="#e2e8f0"), i18n.t("ctx_new_file"))
+        act_new_folder = menu.addAction(get_svg_icon("folder_plus", color="#e2e8f0"), i18n.t("ctx_new_folder"))
         menu.addSeparator()
 
         if index.isValid():
-            act_rename = menu.addAction(get_svg_icon("edit", color="#e2e8f0"), "Yeniden Adlandır")
-            act_copy_path = menu.addAction(get_svg_icon("copy", color="#e2e8f0"), "Göreli Yolu Kopyala")
+            act_rename = menu.addAction(get_svg_icon("edit", color="#e2e8f0"), i18n.t("ctx_rename"))
+            act_copy_path = menu.addAction(get_svg_icon("copy", color="#e2e8f0"), i18n.t("ctx_copy_path"))
             menu.addSeparator()
-            act_delete = menu.addAction(get_svg_icon("trash", color="#ef4444"), "Sil")
+            act_delete = menu.addAction(get_svg_icon("trash", color="#ef4444"), i18n.t("ctx_delete"))
         else:
             act_rename = act_copy_path = act_delete = None
 
@@ -199,7 +215,7 @@ class FileExplorerWidget(QWidget):
             self._create_file_in_dir(self.current_project_dir)
 
     def _create_file_in_dir(self, parent_dir):
-        name, ok = QInputDialog.getText(self, "Yeni Dosya", "Dosya Adı (örn: index.html, main.py):")
+        name, ok = QInputDialog.getText(self, i18n.t("dialog_new_file_title"), i18n.t("dialog_new_file_prompt"))
         if ok and name.strip():
             full_path = os.path.join(parent_dir, name.strip())
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
@@ -213,20 +229,21 @@ class FileExplorerWidget(QWidget):
             self._create_folder_in_dir(self.current_project_dir)
 
     def _create_folder_in_dir(self, parent_dir):
-        name, ok = QInputDialog.getText(self, "Yeni Klasör", "Klasör Adı:")
+        name, ok = QInputDialog.getText(self, i18n.t("dialog_new_folder_title"), i18n.t("dialog_new_folder_prompt"))
         if ok and name.strip():
             os.makedirs(os.path.join(parent_dir, name.strip()), exist_ok=True)
 
     def _rename_path(self, target_path):
         old_name = os.path.basename(target_path)
-        new_name, ok = QInputDialog.getText(self, "Yeniden Adlandır", "Yeni İsim:", text=old_name)
+        new_name, ok = QInputDialog.getText(self, i18n.t("dialog_rename_title"), i18n.t("dialog_rename_prompt"), text=old_name)
         if ok and new_name.strip() and new_name.strip() != old_name:
             new_path = os.path.join(os.path.dirname(target_path), new_name.strip())
             os.rename(target_path, new_path)
 
     def _delete_path(self, target_path):
         name = os.path.basename(target_path)
-        reply = QMessageBox.question(self, "Silme Onayı", f"'{name}' silinecek. Emin misiniz?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg = i18n.t("dialog_delete_msg").replace("{name}", name)
+        reply = QMessageBox.question(self, i18n.t("dialog_delete_title"), msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             if os.path.isdir(target_path):
                 shutil.rmtree(target_path)
@@ -234,14 +251,14 @@ class FileExplorerWidget(QWidget):
                 os.remove(target_path)
 
     def open_project_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Proje Klasörünü Aç", self.current_project_dir or QDir.homePath())
+        folder = QFileDialog.getExistingDirectory(self, i18n.t("dialog_open_proj_title"), self.current_project_dir or QDir.homePath())
         if folder:
             self.set_root_directory(folder, trigger_sync=True)
 
     def new_project(self):
-        folder = QFileDialog.getExistingDirectory(self, "Yeni Projenin Açılacağı Üst Dizin", self.current_project_dir or QDir.homePath())
+        folder = QFileDialog.getExistingDirectory(self, i18n.t("dialog_new_proj_dir"), self.current_project_dir or QDir.homePath())
         if folder:
-            name, ok = QInputDialog.getText(self, "Yeni Proje", "Proje Klasör Adı:")
+            name, ok = QInputDialog.getText(self, i18n.t("dialog_new_proj_title"), i18n.t("dialog_new_proj_prompt"))
             if ok and name.strip():
                 p_path = os.path.join(folder, name.strip())
                 os.makedirs(p_path, exist_ok=True)
@@ -260,13 +277,14 @@ class FileExplorerWidget(QWidget):
                 if f.endswith((".pyc", ".pyo", ".DS_Store")) or f.startswith(("temp_", "draft_")):
                     os.remove(os.path.join(root, f))
                     cleaned += 1
-        QMessageBox.information(self, "Temizlik", f"🧹 {cleaned} geçici dosya temizlendi.")
+        msg = i18n.t("dialog_clean_msg").replace("{count}", str(cleaned))
+        QMessageBox.information(self, i18n.t("dialog_clean_title"), msg)
 
     def export_project_zip(self):
         if not self.current_project_dir:
             return
         name = os.path.basename(self.current_project_dir)
-        save_p, _ = QFileDialog.getSaveFileName(self, "ZIP Kaydet", f"{name}.zip", "ZIP (*.zip)")
+        save_p, _ = QFileDialog.getSaveFileName(self, i18n.t("dialog_zip_title"), f"{name}.zip", "ZIP (*.zip)")
         if save_p:
             with zipfile.ZipFile(save_p, 'w', zipfile.ZIP_DEFLATED) as z:
                 for root, _, files in os.walk(self.current_project_dir):
@@ -275,4 +293,5 @@ class FileExplorerWidget(QWidget):
                     for f in files:
                         fp = os.path.join(root, f)
                         z.write(fp, os.path.relpath(fp, self.current_project_dir))
-            QMessageBox.information(self, "ZIP", f"📦 Proje arşivlendi:\n{save_p}")
+            msg = i18n.t("dialog_zip_msg").replace("{path}", save_p)
+            QMessageBox.information(self, i18n.t("dialog_zip_title"), msg)

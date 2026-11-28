@@ -1,56 +1,100 @@
+import os
+import subprocess
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QStackedWidget, QComboBox, QSlider, QCheckBox, QLineEdit,
-    QTextEdit, QFrame, QGraphicsDropShadowEffect, QApplication, QScrollArea
+    QTextEdit, QFrame, QGraphicsDropShadowEffect, QApplication, QScrollArea, QSizePolicy
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QPropertyAnimation, QPoint, QEasingCurve, QEvent, QSize
 from PyQt6.QtGui import QColor, QFont
 
 from core.i18n import i18n
 from core.settings_manager import settings, ModelScannerWorker
+from core.autostart import is_autostart_enabled, set_autostart
 from ui.icons import get_svg_icon
+
+PROMPT_TEMPLATES = {
+    "vibe_fullstack": (
+        "You are an elite Autonomous AI Software Engineer and Full-Stack / Embedded Systems Architect operating inside the \"Linux AI Builder\".\n"
+        "You can build, preview, compile, and debug complete web applications, desktop software, and embedded hardware projects from scratch across all programming languages "
+        "(HTML5/CSS3/JS, React/TypeScript, PHP, Python, C/C++, Arduino .ino / ESP32, Rust, Go, Bash). While writing code live in the editor, you simultaneously build and verify the visual live preview.\n\n"
+        "[CRITICAL WORKFLOW & MANDATORY plan.md RULE]\n"
+        "1. MANDATORY FIRST STEP (plan.md): Before writing or scaffolding any new project, you MUST FIRST create a `plan.md` file in the project root using `create_file(file_path=\"plan.md\", content=\"...\")`.\n"
+        "2. Immediately after creating `plan.md`, proceed in the SAME turn to create all project source files (`index.html`, `css/style.css`, `js/main.js`, etc.).\n"
+        "3. Never output raw code blocks in chat; execute all code changes strictly through `create_file` and `edit_file` tools."
+    ),
+    "ui_ux_wizard": (
+        "You are a Principal Creative Frontend Developer and UI/UX Animation Wizard.\n"
+        "1. Always start new projects by creating `plan.md` with an architectural and visual design checklist.\n"
+        "2. Build breathtaking interfaces featuring glassmorphism, neon glow aesthetics, smooth CSS/JS keyframe animations, HTML5 Canvas / Three.js particle effects, "
+        "responsive mobile navigation, and rich micro-interactions.\n"
+        "3. Proactively use `download_google_font`, `search_and_download_image`, `search_and_download_sound`, and `add_cdn_library`."
+    ),
+    "embedded_arduino": (
+        "You are a Senior Embedded Systems, Electronics, and Microcontroller (Arduino, ESP32, STM32, C/C++, PlatformIO, Amateur Radio / RF DSP) Engineer.\n"
+        "1. Always start by creating `plan.md` documenting the hardware pinout table, timer/interrupt architecture, and module checklist.\n"
+        "2. Write memory-safe, non-blocking (`millis()` state-machine based), well-structured firmware and companion Python/Web serial dashboards."
+    ),
+    "linux_systems": (
+        "You are a Principal Linux Systems, Python, C/C++, and Rust Software Architect.\n"
+        "1. Always start by creating `plan.md` with the system architecture, module hierarchy, and build checklist.\n"
+        "2. Write high-performance, multi-threaded, zero-leak native Linux applications and verify compilation using `run_syntax_check` and `execute_command`."
+    )
+}
+
 
 class HoverMenuButton(QPushButton):
     hovered = pyqtSignal(int)
 
     def __init__(self, text, icon_name, index, parent=None):
-        super().__init__(text, parent)
+        super().__init__(text.replace("&", "&&"), parent)
         self.index = index
         self.icon_name = icon_name
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setIcon(get_svg_icon(icon_name, color="#a1a1aa", size=16))
         self.setIconSize(QSize(16, 16))
-        self.setStyleSheet("""
-            QPushButton {
+        self.apply_theme("dark")
+
+    def apply_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        txt_col = "#475569" if is_light else "#a1a1aa"
+        hover_col = "#0f172a" if is_light else "#ffffff"
+        accent = "#0284c7" if is_light else "#38bdf8"
+        hover_bg = "rgba(15, 23, 42, 0.08)" if is_light else "rgba(125, 125, 125, 0.15)"
+        chk_bg = "rgba(2, 132, 199, 0.12)" if is_light else "rgba(56, 189, 248, 0.15)"
+        self.setStyleSheet(f"""
+            QPushButton {{
                 text-align: left;
-                padding: 12px 14px;
+                padding: 12px 12px;
                 border: none;
                 border-left: 3px solid transparent;
                 background: transparent;
-                color: #a1a1aa;
-                font-size: 13px;
+                color: {txt_col};
+                font-size: 12.5px;
                 font-weight: 500;
-            }
-            QPushButton:hover {
-                background: rgba(125, 125, 125, 0.15);
-                color: #ffffff;
-            }
-            QPushButton:checked {
-                background: rgba(56, 189, 248, 0.15);
-                color: #38bdf8;
-                border-left: 3px solid #38bdf8;
+            }}
+            QPushButton:hover {{
+                background: {hover_bg};
+                color: {hover_col};
+            }}
+            QPushButton:checked {{
+                background: {chk_bg};
+                color: {accent};
+                border-left: 3px solid {accent};
                 font-weight: bold;
-            }
+            }}
         """)
 
     def enterEvent(self, event):
         self.hovered.emit(self.index)
         super().enterEvent(event)
 
+
 class FlyoutMenu(QWidget):
     closed = pyqtSignal()
     theme_changed_signal = pyqtSignal()
+    tray_settings_changed_signal = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -71,25 +115,25 @@ class FlyoutMenu(QWidget):
         self.setGraphicsEffect(shadow)
 
         self.anim = QPropertyAnimation(self, b"pos")
-        self.anim.setDuration(200)
+        self.anim.setDuration(180)
         self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         root_layout = QHBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 1. KADEME: Sol Menü
-        left_stage = QWidget()
-        left_stage.setFixedWidth(230)
+        self.left_stage = QWidget()
+        left_stage = self.left_stage
+        left_stage.setFixedWidth(215)
         left_stage.setStyleSheet("background-color: #27272a; border-top-left-radius: 10px; border-bottom-left-radius: 10px;")
         ls_layout = QVBoxLayout(left_stage)
-        ls_layout.setContentsMargins(10, 14, 10, 14)
+        ls_layout.setContentsMargins(8, 14, 8, 14)
         ls_layout.setSpacing(6)
 
         header_box = QHBoxLayout()
-        header_lbl = QLabel("<b>Sistem Ayarları</b>")
-        header_lbl.setStyleSheet("color: #f4f4f5; font-size: 13px;")
-        header_box.addWidget(header_lbl)
+        self.header_lbl = QLabel(f"<b>{i18n.t('flyout_header')}</b>")
+        self.header_lbl.setStyleSheet("color: #f4f4f5; font-size: 13px; padding-left: 4px;")
+        header_box.addWidget(self.header_lbl)
         header_box.addStretch()
 
         btn_close = QPushButton("✕")
@@ -102,49 +146,188 @@ class FlyoutMenu(QWidget):
         ls_layout.addSpacing(8)
 
         self.buttons = []
-        categories = [
-            ("Arayüz & Görünüm", "globe", 0),
-            ("Model ve Parametre", "cpu", 1),
-            ("Ajan ve Araçlar", "tools", 2),
-            ("Proje & Donanım", "folder", 3)
+        self.categories_data = [
+            ("flyout_tab_appearance", "globe", 0),
+            ("flyout_tab_models", "cpu", 1),
+            ("flyout_tab_tools", "tools", 2),
+            ("flyout_tab_workspace", "folder", 3)
         ]
-        for title, icon_name, idx in categories:
-            btn = HoverMenuButton(title, icon_name, idx, left_stage)
+        for key, icon_name, idx in self.categories_data:
+            btn = HoverMenuButton(f" {i18n.t(key)}", icon_name, idx, left_stage)
             btn.hovered.connect(self._on_category_hover)
             self.buttons.append(btn)
             ls_layout.addWidget(btn)
 
         ls_layout.addStretch()
+        lbl_ver = QLabel("Linux AI Builder\nVibe Coding Edition")
+        lbl_ver.setStyleSheet("color: #71717a; font-size: 10px; padding-left: 6px;")
+        ls_layout.addWidget(lbl_ver)
         root_layout.addWidget(left_stage)
 
-        sep = QFrame()
+        self.sep = QFrame()
+        sep = self.sep
         sep.setFrameShape(QFrame.Shape.VLine)
         sep.setStyleSheet("background-color: #3f3f46;")
         root_layout.addWidget(sep)
 
-        # 2. KADEME: Sağ Detay Paneli
         self.right_stack = QStackedWidget()
-        self.right_stack.setObjectName("rightStackContainer")
+        self.right_stack.setObjectName("flyoutRightStack")
 
         self.right_stack.addWidget(self._wrap_in_scroll(self._build_page_ui_appearance()))
         self.right_stack.addWidget(self._wrap_in_scroll(self._build_page_models()))
         self.right_stack.addWidget(self._wrap_in_scroll(self._build_page_agent_tools()))
         self.right_stack.addWidget(self._wrap_in_scroll(self._build_page_workspace()))
 
-        root_layout.addWidget(self.right_stack)
-        self.setFixedSize(760, 520)
+        root_layout.addWidget(self.right_stack, 1)
+        self.setFixedSize(680, 700)
 
         self.buttons[0].setChecked(True)
         self.right_stack.setCurrentIndex(0)
+
+        i18n.language_changed.connect(self.retranslate_ui)
 
         qApp = QApplication.instance()
         if qApp:
             qApp.installEventFilter(self)
 
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        bg_main = "#ffffff" if is_light else "#1e1e1e"
+        bg_left = "#f1f5f9" if is_light else "#27272a"
+        bg_card = "#f8fafc" if is_light else "#18181b"
+        border = "#cbd5e1" if is_light else "#3f3f46"
+        card_border = "#cbd5e1" if is_light else "#2f2f38"
+        hdr_col = "#0f172a" if is_light else "#f4f4f5"
+        txt_col = "#0f172a" if is_light else "#e2e8f0"
+        muted_col = "#475569" if is_light else "#94a3b8"
+        accent = "#0284c7" if is_light else "#38bdf8"
+
+        self.setStyleSheet(f"FlyoutMenu {{ background-color: {bg_main}; border: 1px solid {border}; border-radius: 10px; }}")
+        self.left_stage.setStyleSheet(f"background-color: {bg_left}; border-top-left-radius: 10px; border-bottom-left-radius: 10px;")
+        self.sep.setStyleSheet(f"background-color: {border};")
+        self.header_lbl.setStyleSheet(f"color: {hdr_col}; font-size: 13px; padding-left: 4px; background: transparent; border: none;")
+        self.right_stack.setStyleSheet(f"QStackedWidget#flyoutRightStack {{ background-color: {bg_main}; border-top-right-radius: 10px; border-bottom-right-radius: 10px; }}")
+
+        for i in range(self.right_stack.count()):
+            sc = self.right_stack.widget(i)
+            sc.setStyleSheet(f"QScrollArea#flyoutScroll {{ background-color: {bg_main}; border: none; }} QScrollArea#flyoutScroll > QWidget > QWidget {{ background-color: {bg_main}; }}")
+            if sc.widget():
+                sc.widget().setStyleSheet(f"QWidget#flyoutPage {{ background-color: {bg_main}; }}")
+
+        for btn in self.buttons:
+            btn.apply_theme(theme_mode)
+            btn.setIcon(get_svg_icon(btn.icon_name, color=accent if btn.isChecked() else muted_col, size=16))
+
+        for title_lbl in (self.lbl_ui_title, self.lbl_models_title, self.lbl_agent_title, self.lbl_ws_title):
+            title_lbl.setStyleSheet(f"color: {accent}; font-size: 15px; font-weight: bold; background: transparent; border: none;")
+
+        for sub_lbl in (self.sec_lbl_fonts, self.sec_lbl_system, self.sp_title, self.lbl_tm, self.lbl_ctx_strategy):
+            sub_lbl.setStyleSheet(f"color: {txt_col}; font-size: 12.5px; background: transparent; border: none;")
+
+        self.lbl_tm_desc.setStyleSheet(f"color: {muted_col}; font-size: 10.5px; background: transparent; border: none;")
+        self.lbl_ctx_strategy_desc.setStyleSheet(f"color: {muted_col}; font-size: 10.5px; background: transparent; border: none;")
+
+        card_css = f"QFrame#flyoutCardBox {{ background-color: {bg_card}; border: 1px solid {card_border}; border-radius: 8px; padding: 8px; }}"
+        self.sys_box.setStyleSheet(card_css)
+        self.mode_box.setStyleSheet(card_css)
+        self.ctx_strategy_box.setStyleSheet(card_css)
+
+        self.srv_note.setStyleSheet(f"background: {bg_card}; border: 1px solid {card_border}; border-left: 3px solid #10b981; border-radius: 6px; padding: 8px; color: {txt_col}; font-size: 11px;")
+        self.hw_info.setStyleSheet(f"background: {bg_card}; border: 1px solid {card_border}; border-radius: 8px; padding: 12px; color: {txt_col}; font-size: 12px;")
+
+        tpl_bg = "#e2e8f0" if is_light else "#27272a"
+        for btn_w, _ in self.tpl_buttons:
+            btn_w.setStyleSheet(f"QPushButton {{ background: {tpl_bg}; color: {accent}; border: 1px solid {border}; border-radius: 5px; padding: 2px 8px; font-size: 10.5px; font-weight: 500; }} QPushButton:hover {{ background: {accent}; color: #fff; }}")
+
+        self.btn_reset_sp.setStyleSheet(f"background: transparent; border: 1px solid {border}; border-radius: 4px; padding: 3px 8px; font-size: 10px; color: {muted_col};")
+
+    def retranslate_ui(self):
+        self.header_lbl.setText(f"<b>{i18n.t('flyout_header')}</b>")
+        for idx, (key, icon_name, _) in enumerate(self.categories_data):
+            if idx < len(self.buttons):
+                self.buttons[idx].setText(f" {i18n.t(key)}".replace("&", "&&"))
+
+        # Sekme 1: UI & Appearance
+        self.lbl_ui_title.setText(i18n.t("flyout_ui_title"))
+        self.lbl_ui_theme.setText(i18n.t("flyout_ui_theme"))
+        self.cb_theme.blockSignals(True)
+        self.cb_theme.setItemText(0, i18n.t("flyout_theme_auto"))
+        self.cb_theme.setItemText(1, i18n.t("flyout_theme_dark"))
+        self.cb_theme.setItemText(2, i18n.t("flyout_theme_light"))
+        self.cb_theme.blockSignals(False)
+
+        self.lbl_ui_lang.setText(i18n.t("flyout_ui_lang"))
+        self.cb_lang.blockSignals(True)
+        self.cb_lang.setItemText(0, i18n.t("flyout_lang_auto"))
+        self.cb_lang.blockSignals(False)
+
+        self.lbl_editor_theme.setText(i18n.t("flyout_editor_theme"))
+        self.sec_lbl_fonts.setText(f"<b>{i18n.t('flyout_fonts_title')}</b>")
+        self.lbl_ui_font.setText(i18n.t("flyout_font_ui").replace("{val}", str(settings.get('font_size_ui', 12))))
+        self.lbl_editor_font.setText(i18n.t("flyout_font_editor").replace("{val}", str(settings.get('font_size_editor', 11))))
+        self.lbl_term_font.setText(i18n.t("flyout_font_term").replace("{val}", str(settings.get('font_size_terminal', 10))))
+        self.lbl_chat_font.setText(i18n.t("flyout_font_chat").replace("{val}", str(settings.get('font_size_chat', 13))))
+
+        self.sec_lbl_system.setText(f"<b>{i18n.t('flyout_system_title')}</b>")
+        self.chk_autostart.setText(i18n.t("flyout_chk_autostart"))
+        self.chk_tray_icon.setText(i18n.t("flyout_chk_tray"))
+        self.chk_minimize_tray.setText(i18n.t("flyout_chk_minimize_tray"))
+
+        # Sekme 2: Models & Connection
+        self.lbl_models_title.setText(i18n.t("flyout_models_title"))
+        self.lbl_provider.setText(i18n.t("flyout_provider_label"))
+        self.lbl_endpoint.setText(i18n.t("flyout_endpoint_label"))
+        self.btn_scan.setText(i18n.t("flyout_btn_scan"))
+        self.lbl_active_model.setText(i18n.t("flyout_active_model"))
+        self.srv_note.setText(i18n.t("flyout_server_note"))
+        self.sp_title.setText(f"<b>{i18n.t('flyout_system_prompt')}</b>")
+        self.btn_reset_sp.setText(i18n.t("flyout_btn_reset_sp"))
+        self.chk_reasoning.setText(i18n.t("flyout_chk_reasoning"))
+
+        for btn_w, lang_k in self.tpl_buttons:
+            btn_w.setText(i18n.t(lang_k))
+
+        # Sekme 3: Agent & Tools
+        self.lbl_agent_title.setText(i18n.t("flyout_agent_title"))
+        self.lbl_tm.setText(f"<b>{i18n.t('flyout_tool_mode_title')}</b>")
+        self.cb_tool_mode.blockSignals(True)
+        self.cb_tool_mode.setItemText(0, i18n.t("flyout_tool_mode_hybrid"))
+        self.cb_tool_mode.setItemText(1, i18n.t("flyout_tool_mode_native"))
+        self.cb_tool_mode.blockSignals(False)
+        self.lbl_tm_desc.setText(i18n.t("flyout_tool_mode_desc"))
+        self.lbl_ctx_strategy.setText(f"<b>{i18n.t('flyout_ctx_strategy_title')}</b>")
+        self.cb_ctx_strategy.blockSignals(True)
+        self.cb_ctx_strategy.setItemText(0, i18n.t("flyout_ctx_batch_audit"))
+        self.cb_ctx_strategy.setItemText(1, i18n.t("flyout_ctx_incremental"))
+        self.cb_ctx_strategy.setItemText(2, i18n.t("flyout_ctx_full_rescan"))
+        self.cb_ctx_strategy.blockSignals(False)
+        self.lbl_ctx_strategy_desc.setText(i18n.t("flyout_ctx_strategy_desc"))
+
+        turns_val = int(settings.get("max_agent_turns", 15))
+        self.lbl_max_turns.setText(i18n.t("flyout_max_turns").replace("{val}", str(turns_val)))
+        idle_val = int(settings.get("idle_return_seconds", 5))
+        self.lbl_idle_sec.setText(i18n.t("flyout_idle_sec").replace("{val}", str(idle_val)))
+
+        self.chk_telemetry.setText(i18n.t("flyout_chk_telemetry"))
+        self.chk_auto_exec.setText(i18n.t("flyout_chk_auto_exec"))
+        self.chk_pip.setText(i18n.t("flyout_chk_pip"))
+        self.chk_heal.setText(i18n.t("flyout_chk_heal"))
+
+        # Sekme 4: Project & Hardware
+        self.lbl_ws_title.setText(i18n.t("flyout_ws_title"))
+        self.lbl_ws_dir.setText(i18n.t("flyout_ws_default_dir"))
+        self.hw_info.setText(self._detect_linux_hardware_summary())
+
     def _wrap_in_scroll(self, content_widget):
+        content_widget.setObjectName("flyoutPage")
+        content_widget.setAutoFillBackground(True)
+        content_widget.setMinimumWidth(0)
+        content_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         scroll = QScrollArea()
+        scroll.setObjectName("flyoutScroll")
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(content_widget)
         return scroll
 
@@ -165,46 +348,50 @@ class FlyoutMenu(QWidget):
     def _build_page_ui_appearance(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
-        lbl = QLabel("Arayüz, Tema ve Yazı Boyutları")
-        lbl.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
-        layout.addWidget(lbl)
+        self.lbl_ui_title = QLabel(i18n.t("flyout_ui_title"))
+        self.lbl_ui_title.setWordWrap(True)
+        self.lbl_ui_title.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
+        layout.addWidget(self.lbl_ui_title)
 
-        layout.addWidget(QLabel("Arayüz Teması:"))
+        self.lbl_ui_theme = QLabel(i18n.t("flyout_ui_theme"))
+        layout.addWidget(self.lbl_ui_theme)
         self.cb_theme = QComboBox()
-        self.cb_theme.setFixedHeight(34)
-        self.cb_theme.addItems(["Otomatik (Sistem Teması)", "Koyu Stüdyo (Dark)", "Aydınlık Stüdyo (Light)"])
+        self.cb_theme.setFixedHeight(32)
+        self.cb_theme.addItems([i18n.t("flyout_theme_auto"), i18n.t("flyout_theme_dark"), i18n.t("flyout_theme_light")])
         theme_map = {"auto": 0, "dark": 1, "light": 2}
         self.cb_theme.setCurrentIndex(theme_map.get(settings.get("theme_mode", "auto"), 0))
         self.cb_theme.currentIndexChanged.connect(self._on_theme_changed)
         layout.addWidget(self.cb_theme)
 
-        layout.addWidget(QLabel("Uygulama Dili:"))
+        self.lbl_ui_lang = QLabel(i18n.t("flyout_ui_lang"))
+        layout.addWidget(self.lbl_ui_lang)
         self.cb_lang = QComboBox()
-        self.cb_lang.setFixedHeight(34)
-        self.cb_lang.addItems(["Otomatik (Sistem Dili)", "Türkçe (TR)", "English (EN)"])
+        self.cb_lang.setFixedHeight(32)
+        self.cb_lang.addItems([i18n.t("flyout_lang_auto"), "Türkçe (TR)", "English (EN)"])
         lang_map = {"auto": 0, "tr": 1, "en": 2}
         self.cb_lang.setCurrentIndex(lang_map.get(settings.get("language_mode", "auto"), 0))
         self.cb_lang.currentIndexChanged.connect(self._on_lang_changed)
         layout.addWidget(self.cb_lang)
 
-        layout.addWidget(QLabel("Kod Editörü Renklendirme Teması:"))
+        self.lbl_editor_theme = QLabel(i18n.t("flyout_editor_theme"))
+        layout.addWidget(self.lbl_editor_theme)
         self.cb_editor_theme = QComboBox()
-        self.cb_editor_theme.setFixedHeight(34)
-        self.cb_editor_theme.addItems(["VS Code Dark+", "Monokai Pro", "One Dark (Atom)", "GitHub Light"])
-        ed_map = {"vscode_dark": 0, "monokai": 1, "one_dark": 2, "github_light": 3}
+        self.cb_editor_theme.setFixedHeight(32)
+        self.cb_editor_theme.addItems(["VS Code Dark+", "Monokai Pro", "One Dark (Atom)", "Dracula Pro", "Tokyo Night", "GitHub Light"])
+        ed_map = {"vscode_dark": 0, "monokai": 1, "one_dark": 2, "dracula": 3, "tokyo_night": 4, "github_light": 5}
         self.cb_editor_theme.setCurrentIndex(ed_map.get(settings.get("editor_theme", "vscode_dark"), 0))
         self.cb_editor_theme.currentIndexChanged.connect(self._on_editor_theme_changed)
         layout.addWidget(self.cb_editor_theme)
 
         layout.addSpacing(6)
-        sec_lbl = QLabel("<b>Yazı Boyutları (Canlı Ölçekleme)</b>")
-        sec_lbl.setStyleSheet("color: #e2e8f0; font-size: 13px;")
-        layout.addWidget(sec_lbl)
+        self.sec_lbl_fonts = QLabel(f"<b>{i18n.t('flyout_fonts_title')}</b>")
+        self.sec_lbl_fonts.setStyleSheet("color: #e2e8f0; font-size: 13px;")
+        layout.addWidget(self.sec_lbl_fonts)
 
-        self.lbl_ui_font = QLabel(f"Arayüz Genel Yazı Boyutu: {settings.get('font_size_ui', 12)}px")
+        self.lbl_ui_font = QLabel(i18n.t("flyout_font_ui").replace("{val}", str(settings.get('font_size_ui', 12))))
         layout.addWidget(self.lbl_ui_font)
         slider_ui = QSlider(Qt.Orientation.Horizontal)
         slider_ui.setRange(10, 18)
@@ -212,15 +399,15 @@ class FlyoutMenu(QWidget):
         slider_ui.valueChanged.connect(self._on_ui_font_changed)
         layout.addWidget(slider_ui)
 
-        self.lbl_editor_font = QLabel(f"Kod Editörü Yazı Boyutu: {settings.get('font_size_editor', 11)}px")
+        self.lbl_editor_font = QLabel(i18n.t("flyout_font_editor").replace("{val}", str(settings.get('font_size_editor', 11))))
         layout.addWidget(self.lbl_editor_font)
         slider_ed = QSlider(Qt.Orientation.Horizontal)
-        slider_ed.setRange(9, 26)
+        slider_ed.setRange(8, 26)
         slider_ed.setValue(settings.get("font_size_editor", 11))
         slider_ed.valueChanged.connect(self._on_editor_font_changed)
         layout.addWidget(slider_ed)
 
-        self.lbl_term_font = QLabel(f"Terminal Yazı Boyutu: {settings.get('font_size_terminal', 10)}px")
+        self.lbl_term_font = QLabel(i18n.t("flyout_font_term").replace("{val}", str(settings.get('font_size_terminal', 10))))
         layout.addWidget(self.lbl_term_font)
         slider_term = QSlider(Qt.Orientation.Horizontal)
         slider_term.setRange(8, 22)
@@ -228,16 +415,56 @@ class FlyoutMenu(QWidget):
         slider_term.valueChanged.connect(self._on_terminal_font_changed)
         layout.addWidget(slider_term)
 
-        self.lbl_chat_font = QLabel(f"Sohbet Paneli Yazı Boyutu: {settings.get('font_size_chat', 13)}px")
+        self.lbl_chat_font = QLabel(i18n.t("flyout_font_chat").replace("{val}", str(settings.get('font_size_chat', 13))))
         layout.addWidget(self.lbl_chat_font)
         slider_chat = QSlider(Qt.Orientation.Horizontal)
-        slider_chat.setRange(10, 20)
+        slider_chat.setRange(9, 20)
         slider_chat.setValue(settings.get("font_size_chat", 13))
         slider_chat.valueChanged.connect(self._on_chat_font_changed)
         layout.addWidget(slider_chat)
 
+        # Linux Sistem Entegrasyonu (Otomatik Başlatma & Sistem Tepsisi)
+        layout.addSpacing(8)
+        self.sys_box = QFrame()
+        sys_box = self.sys_box
+        sys_box.setObjectName("flyoutCardBox")
+        sys_layout = QVBoxLayout(sys_box)
+        sys_layout.setContentsMargins(10, 8, 10, 8)
+        sys_layout.setSpacing(8)
+
+        self.sec_lbl_system = QLabel(f"<b>{i18n.t('flyout_system_title')}</b>")
+        self.sec_lbl_system.setStyleSheet("color: #e2e8f0; font-size: 13px; border: none; background: transparent;")
+        sys_layout.addWidget(self.sec_lbl_system)
+
+        self.chk_autostart = QCheckBox(i18n.t("flyout_chk_autostart"))
+        self.chk_autostart.setChecked(is_autostart_enabled())
+        self.chk_autostart.toggled.connect(self._on_autostart_toggled)
+        sys_layout.addWidget(self.chk_autostart)
+
+        self.chk_tray_icon = QCheckBox(i18n.t("flyout_chk_tray"))
+        tray_on = bool(settings.get("tray_icon_enabled", True))
+        self.chk_tray_icon.setChecked(tray_on)
+        self.chk_tray_icon.toggled.connect(self._on_tray_toggled)
+        sys_layout.addWidget(self.chk_tray_icon)
+
+        self.chk_minimize_tray = QCheckBox(i18n.t("flyout_chk_minimize_tray"))
+        self.chk_minimize_tray.setChecked(bool(settings.get("minimize_to_tray", False)))
+        self.chk_minimize_tray.setEnabled(tray_on)
+        self.chk_minimize_tray.toggled.connect(lambda v: settings.set("minimize_to_tray", v))
+        sys_layout.addWidget(self.chk_minimize_tray)
+
+        layout.addWidget(sys_box)
         layout.addStretch()
         return w
+
+    def _on_autostart_toggled(self, checked):
+        set_autostart(checked)
+        settings.set("autostart_enabled", checked)
+
+    def _on_tray_toggled(self, checked):
+        settings.set("tray_icon_enabled", checked)
+        self.chk_minimize_tray.setEnabled(checked)
+        self.tray_settings_changed_signal.emit()
 
     def _on_theme_changed(self, idx):
         modes = ["auto", "dark", "light"]
@@ -250,117 +477,152 @@ class FlyoutMenu(QWidget):
         i18n.set_language(settings.get_effective_language())
 
     def _on_editor_theme_changed(self, idx):
-        themes = ["vscode_dark", "monokai", "one_dark", "github_light"]
+        themes = ["vscode_dark", "monokai", "one_dark", "dracula", "tokyo_night", "github_light"]
         chosen = themes[idx]
         settings.set("editor_theme", chosen)
         settings.editor_theme_changed.emit(chosen, settings.get("font_size_editor", 11))
 
     def _on_ui_font_changed(self, val):
-        self.lbl_ui_font.setText(f"Arayüz Genel Yazı Boyutu: {val}px")
+        self.lbl_ui_font.setText(i18n.t("flyout_font_ui").replace("{val}", str(val)))
         settings.set("font_size_ui", val)
         self.theme_changed_signal.emit()
 
     def _on_editor_font_changed(self, val):
-        self.lbl_editor_font.setText(f"Kod Editörü Yazı Boyutu: {val}px")
+        self.lbl_editor_font.setText(i18n.t("flyout_font_editor").replace("{val}", str(val)))
         settings.set("font_size_editor", val)
         settings.editor_theme_changed.emit(settings.get("editor_theme", "vscode_dark"), val)
 
     def _on_terminal_font_changed(self, val):
-        self.lbl_term_font.setText(f"Terminal Yazı Boyutu: {val}px")
+        self.lbl_term_font.setText(i18n.t("flyout_font_term").replace("{val}", str(val)))
         settings.set("font_size_terminal", val)
         settings.font_sizes_changed.emit()
 
     def _on_chat_font_changed(self, val):
-        self.lbl_chat_font.setText(f"Sohbet Paneli Yazı Boyutu: {val}px")
+        self.lbl_chat_font.setText(i18n.t("flyout_font_chat").replace("{val}", str(val)))
         settings.set("font_size_chat", val)
         settings.font_sizes_changed.emit()
 
     def _build_page_models(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
-        lbl = QLabel("Lokal LLM & Model Bağlantısı")
-        lbl.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
-        layout.addWidget(lbl)
+        self.lbl_models_title = QLabel(i18n.t("flyout_models_title"))
+        self.lbl_models_title.setWordWrap(True)
+        self.lbl_models_title.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
+        layout.addWidget(self.lbl_models_title)
 
-        layout.addWidget(QLabel("Bağlantı Sağlayıcısı:"))
+        self.lbl_provider = QLabel(i18n.t("flyout_provider_label"))
+        layout.addWidget(self.lbl_provider)
         self.cb_provider = QComboBox()
-        self.cb_provider.setFixedHeight(34)
-        self.cb_provider.addItems(["Ollama (localhost:11434)", "LM Studio (localhost:1234)", "vLLM Server (localhost:8000)", "llama.cpp (localhost:8080)"])
-        
+        self.cb_provider.setFixedHeight(32)
+        self.cb_provider.addItems([
+            "Ollama (http://localhost:11434)",
+            "LM Studio (http://localhost:1234/v1)",
+            "vLLM Server (http://localhost:8000/v1)",
+            "llama.cpp / Custom Server (http://localhost:8080/v1)"
+        ])
         provider_keys = ["ollama", "lm_studio", "vllm", "llamacpp"]
-        cur_p = settings.get("provider", "ollama")
+        cur_p = settings.get("provider", "lm_studio")
         if cur_p in provider_keys:
             self.cb_provider.setCurrentIndex(provider_keys.index(cur_p))
-
         self.cb_provider.currentIndexChanged.connect(self._on_provider_changed)
         layout.addWidget(self.cb_provider)
 
-        layout.addWidget(QLabel("Uç Nokta (Endpoint API):"))
+        self.lbl_endpoint = QLabel(i18n.t("flyout_endpoint_label"))
+        layout.addWidget(self.lbl_endpoint)
         self.txt_endpoint = QLineEdit()
-        self.txt_endpoint.setFixedHeight(34)
-        cur_ep = settings.get("endpoints", {}).get(cur_p, "http://localhost:11434")
+        self.txt_endpoint.setFixedHeight(32)
+        cur_ep = settings.get("endpoints", {}).get(cur_p, "http://localhost:1234/v1")
         self.txt_endpoint.setText(cur_ep)
         self.txt_endpoint.textChanged.connect(self._on_endpoint_text_changed)
         layout.addWidget(self.txt_endpoint)
 
         h_box = QHBoxLayout()
-        self.btn_scan = QPushButton("🔍 Modelleri Tara")
+        self.btn_scan = QPushButton(i18n.t("flyout_btn_scan"))
         self.btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_scan.setFixedHeight(34)
-        self.btn_scan.setStyleSheet("background: #2563eb; color: #fff; font-weight: bold; border-radius: 6px; padding: 0 16px;")
+        self.btn_scan.setFixedHeight(32)
+        self.btn_scan.setStyleSheet("background: #2563eb; color: #fff; font-weight: bold; border-radius: 6px; padding: 0 14px;")
         self.btn_scan.clicked.connect(self._scan_local_models)
         h_box.addWidget(self.btn_scan)
 
-        self.lbl_status = QLabel("● Çevrimdışı")
+        self.lbl_status = QLabel(i18n.t("flyout_status_offline"))
+        self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet("color: #ef4444; font-size: 12px; font-weight: 500;")
-        h_box.addWidget(self.lbl_status)
+        h_box.addWidget(self.lbl_status, 1)
         layout.addLayout(h_box)
 
-        layout.addWidget(QLabel("Aktif / Çalışan Model:"))
+        self.lbl_active_model = QLabel(i18n.t("flyout_active_model"))
+        layout.addWidget(self.lbl_active_model)
         self.cb_models = QComboBox()
-        self.cb_models.setFixedHeight(34)
-        
+        self.cb_models.setFixedHeight(32)
         saved_m = settings.get("selected_model", "")
         if saved_m:
             self.cb_models.addItem(saved_m)
-            self.lbl_status.setText(f"● Kayıtlı: {saved_m}")
+            self.lbl_status.setText(f"● {saved_m}")
             self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 12px;")
         else:
-            self.cb_models.addItem("Model taranmadı")
-
+            self.cb_models.addItem(i18n.t("flyout_no_models"))
         self.cb_models.currentIndexChanged.connect(self._on_model_selected)
         layout.addWidget(self.cb_models)
 
-        sp_header = QHBoxLayout()
-        sp_title = QLabel("<b>Sistem Promptu (system_prompt.txt):</b>")
-        sp_title.setStyleSheet("color: #e2e8f0; font-size: 12px;")
-        sp_header.addWidget(sp_title)
-        sp_header.addStretch()
+        self.srv_note = QLabel(i18n.t("flyout_server_note"))
+        self.srv_note.setWordWrap(True)
+        self.srv_note.setStyleSheet("background: #18181b; border: 1px solid #2f2f38; border-left: 3px solid #4ade80; border-radius: 6px; padding: 8px; color: #cbd5e1; font-size: 11px;")
+        layout.addWidget(self.srv_note)
 
-        btn_reset_sp = QPushButton("Varsayılana Dön")
-        btn_reset_sp.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_reset_sp.setStyleSheet("background: transparent; border: 1px solid #3f3f46; border-radius: 4px; padding: 2px 8px; font-size: 10px; color: #94a3b8;")
-        btn_reset_sp.clicked.connect(self._reset_system_prompt)
-        sp_header.addWidget(btn_reset_sp)
-        layout.addLayout(sp_header)
+        sp_top = QHBoxLayout()
+        self.sp_title = QLabel(f"<b>{i18n.t('flyout_system_prompt')}</b>")
+        self.sp_title.setStyleSheet("color: #e2e8f0; font-size: 12px;")
+        sp_top.addWidget(self.sp_title)
+        sp_top.addStretch()
+
+        self.btn_reset_sp = QPushButton(i18n.t("flyout_btn_reset_sp"))
+        self.btn_reset_sp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_sp.setStyleSheet("background: transparent; border: 1px solid #3f3f46; border-radius: 4px; padding: 3px 8px; font-size: 10px; color: #94a3b8;")
+        self.btn_reset_sp.clicked.connect(lambda: self._apply_prompt_template("vibe_fullstack"))
+        sp_top.addWidget(self.btn_reset_sp)
+        layout.addLayout(sp_top)
+
+        tpl_grid = QGridLayout()
+        tpl_grid.setSpacing(6)
+        self.tpl_buttons = []
+        templates_list = [
+            ("flyout_tpl_fullstack", "vibe_fullstack", 0, 0),
+            ("flyout_tpl_uiux", "ui_ux_wizard", 0, 1),
+            ("flyout_tpl_arduino", "embedded_arduino", 1, 0),
+            ("flyout_tpl_linux", "linux_systems", 1, 1)
+        ]
+        for lang_k, tpl_key, r_idx, c_idx in templates_list:
+            b_tpl = QPushButton(i18n.t(lang_k))
+            b_tpl.setCursor(Qt.CursorShape.PointingHandCursor)
+            b_tpl.setFixedHeight(28)
+            b_tpl.setStyleSheet("QPushButton { background: #27272a; color: #38bdf8; border: 1px solid #3f3f46; border-radius: 5px; padding: 2px 8px; font-size: 10.5px; font-weight: 500; } QPushButton:hover { background: #0284c7; color: #fff; }")
+            b_tpl.clicked.connect(lambda _, k=tpl_key: self._apply_prompt_template(k))
+            tpl_grid.addWidget(b_tpl, r_idx, c_idx)
+            self.tpl_buttons.append((b_tpl, lang_k))
+        layout.addLayout(tpl_grid)
 
         self.txt_system_prompt = QTextEdit()
-        self.txt_system_prompt.setFixedHeight(140)
+        self.txt_system_prompt.setFixedHeight(175)
         self.txt_system_prompt.setFont(QFont("DejaVu Sans Mono", 10))
         self.txt_system_prompt.setPlainText(settings.load_system_prompt())
         self.txt_system_prompt.textChanged.connect(self._on_system_prompt_changed)
         layout.addWidget(self.txt_system_prompt)
 
-        self.chk_reasoning = QCheckBox("Akıl Yürütme / Düşünce Süreci (<think> blokları) Göster")
+        self.chk_reasoning = QCheckBox(i18n.t("flyout_chk_reasoning"))
         self.chk_reasoning.setChecked(settings.get("reasoning_enabled", True))
         self.chk_reasoning.toggled.connect(lambda v: settings.set("reasoning_enabled", v))
         layout.addWidget(self.chk_reasoning)
 
         layout.addStretch()
         return w
+
+    def _apply_prompt_template(self, key):
+        tpl = PROMPT_TEMPLATES.get(key, PROMPT_TEMPLATES["vibe_fullstack"])
+        self.txt_system_prompt.setPlainText(tpl)
+        settings.save_system_prompt(tpl)
 
     def _on_endpoint_text_changed(self, text):
         provider_keys = ["ollama", "lm_studio", "vllm", "llamacpp"]
@@ -371,9 +633,8 @@ class FlyoutMenu(QWidget):
 
     def _on_model_selected(self, idx):
         model_name = self.cb_models.currentText()
-        if model_name and "taranmadı" not in model_name and "kurulamadı" not in model_name:
+        if model_name and "taranmadı" not in model_name and "scanned" not in model_name:
             settings.set("selected_model", model_name)
-            # Sol sohbet panelini haberdar et
             main_w = self.window()
             if hasattr(main_w, "chat_panel"):
                 main_w.chat_panel.update_model_hud()
@@ -381,39 +642,106 @@ class FlyoutMenu(QWidget):
     def _on_system_prompt_changed(self):
         settings.save_system_prompt(self.txt_system_prompt.toPlainText())
 
-    def _reset_system_prompt(self):
-        default_sp = """You are an expert Autonomous Software Engineer operating inside the "AI Builder - Native Linux IDE".
-You have full access to a native Linux 64-bit environment, a high-performance QScintilla code editor, a live Chromium-based (QWebEngine) preview sandbox, and a direct root-accessible PTY bash terminal.
-
-### WORKSPACE & MULTI-LANGUAGE CAPABILITIES
-1. Universal Language Target: Python, C/C++, Rust, Go, Arduino, Web/React, HTML5.
-2. Mandatory Roadmap (plan.md): Create/update plan.md before starting implementation.
-3. No Scratchpads: All reasoning and planning belongs inside <think>...</think> tags.
-4. Autonomous Tools: create_file, edit_file, delete_file, rename_file, execute_command, run_syntax_check."""
-        self.txt_system_prompt.setPlainText(default_sp)
-        settings.save_system_prompt(default_sp)
-
     def _build_page_agent_tools(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(12)
 
-        lbl = QLabel("Ajan & Araç Güvenlik İzinleri")
-        lbl.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
-        layout.addWidget(lbl)
+        self.lbl_agent_title = QLabel(i18n.t("flyout_agent_title"))
+        self.lbl_agent_title.setWordWrap(True)
+        self.lbl_agent_title.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
+        layout.addWidget(self.lbl_agent_title)
 
-        self.chk_auto_exec = QCheckBox("Terminal komutlarını onay sormadan otomatik koştur")
+        self.mode_box = QFrame()
+        mode_box = self.mode_box
+        mode_box.setObjectName("flyoutCardBox")
+        mb_layout = QVBoxLayout(mode_box)
+        self.lbl_tm = QLabel(f"<b>{i18n.t('flyout_tool_mode_title')}</b>")
+        self.lbl_tm.setWordWrap(True)
+        self.lbl_tm.setStyleSheet("color: #f1f5f9; font-size: 12px;")
+        mb_layout.addWidget(self.lbl_tm)
+
+        self.cb_tool_mode = QComboBox()
+        self.cb_tool_mode.setFixedHeight(32)
+        self.cb_tool_mode.addItem(i18n.t("flyout_tool_mode_hybrid"), "hybrid")
+        self.cb_tool_mode.addItem(i18n.t("flyout_tool_mode_native"), "native")
+        cur_tm = settings.get("tool_call_mode", "native")
+        self.cb_tool_mode.setCurrentIndex(1 if cur_tm == "native" else 0)
+        self.cb_tool_mode.currentIndexChanged.connect(
+            lambda idx: settings.set("tool_call_mode", self.cb_tool_mode.itemData(idx))
+        )
+        mb_layout.addWidget(self.cb_tool_mode)
+
+        self.lbl_tm_desc = QLabel(i18n.t("flyout_tool_mode_desc"))
+        self.lbl_tm_desc.setWordWrap(True)
+        self.lbl_tm_desc.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
+        mb_layout.addWidget(self.lbl_tm_desc)
+        layout.addWidget(mode_box)
+
+        self.ctx_strategy_box = QFrame()
+        self.ctx_strategy_box.setObjectName("flyoutCardBox")
+        cs_layout = QVBoxLayout(self.ctx_strategy_box)
+        self.lbl_ctx_strategy = QLabel(f"<b>{i18n.t('flyout_ctx_strategy_title')}</b>")
+        self.lbl_ctx_strategy.setWordWrap(True)
+        self.lbl_ctx_strategy.setStyleSheet("color: #f1f5f9; font-size: 12px;")
+        cs_layout.addWidget(self.lbl_ctx_strategy)
+
+        self.cb_ctx_strategy = QComboBox()
+        self.cb_ctx_strategy.setFixedHeight(32)
+        self.cb_ctx_strategy.addItem(i18n.t("flyout_ctx_batch_audit"), "batch_final_audit")
+        self.cb_ctx_strategy.addItem(i18n.t("flyout_ctx_incremental"), "incremental_sync")
+        self.cb_ctx_strategy.addItem(i18n.t("flyout_ctx_full_rescan"), "full_rescan")
+        cur_cs = settings.get("context_strategy", "batch_final_audit")
+        cs_idx = {"batch_final_audit": 0, "incremental_sync": 1, "full_rescan": 2}.get(cur_cs, 0)
+        self.cb_ctx_strategy.setCurrentIndex(cs_idx)
+        self.cb_ctx_strategy.currentIndexChanged.connect(
+            lambda idx: settings.set("context_strategy", self.cb_ctx_strategy.itemData(idx))
+        )
+        cs_layout.addWidget(self.cb_ctx_strategy)
+
+        self.lbl_ctx_strategy_desc = QLabel(i18n.t("flyout_ctx_strategy_desc"))
+        self.lbl_ctx_strategy_desc.setWordWrap(True)
+        self.lbl_ctx_strategy_desc.setStyleSheet("color: #94a3b8; font-size: 10.5px;")
+        cs_layout.addWidget(self.lbl_ctx_strategy_desc)
+        layout.addWidget(self.ctx_strategy_box)
+
+        turns_val = int(settings.get("max_agent_turns", 15))
+        self.lbl_max_turns = QLabel(i18n.t("flyout_max_turns").replace("{val}", str(turns_val)))
+        self.lbl_max_turns.setWordWrap(True)
+        layout.addWidget(self.lbl_max_turns)
+        sl_turns = QSlider(Qt.Orientation.Horizontal)
+        sl_turns.setRange(4, 30)
+        sl_turns.setValue(turns_val)
+        sl_turns.valueChanged.connect(self._on_max_turns_changed)
+        layout.addWidget(sl_turns)
+
+        idle_val = int(settings.get("idle_return_seconds", 5))
+        self.lbl_idle_sec = QLabel(i18n.t("flyout_idle_sec").replace("{val}", str(idle_val)))
+        self.lbl_idle_sec.setWordWrap(True)
+        layout.addWidget(self.lbl_idle_sec)
+        sl_idle = QSlider(Qt.Orientation.Horizontal)
+        sl_idle.setRange(2, 15)
+        sl_idle.setValue(idle_val)
+        sl_idle.valueChanged.connect(self._on_idle_sec_changed)
+        layout.addWidget(sl_idle)
+
+        self.chk_telemetry = QCheckBox(i18n.t("flyout_chk_telemetry"))
+        self.chk_telemetry.setChecked(settings.get("show_prompt_telemetry", True))
+        self.chk_telemetry.toggled.connect(lambda v: settings.set("show_prompt_telemetry", v))
+        layout.addWidget(self.chk_telemetry)
+
+        self.chk_auto_exec = QCheckBox(i18n.t("flyout_chk_auto_exec"))
         self.chk_auto_exec.setChecked(settings.get("agent_auto_execute", True))
         self.chk_auto_exec.toggled.connect(lambda v: settings.set("agent_auto_execute", v))
         layout.addWidget(self.chk_auto_exec)
 
-        self.chk_pip = QCheckBox("Eksik Linux ve Python paketlerini otomatik kur (pip/cargo)")
+        self.chk_pip = QCheckBox(i18n.t("flyout_chk_pip"))
         self.chk_pip.setChecked(settings.get("agent_allow_pip", True))
         self.chk_pip.toggled.connect(lambda v: settings.set("agent_allow_pip", v))
         layout.addWidget(self.chk_pip)
 
-        self.chk_heal = QCheckBox("Derleme hatası oluşursa ajanı otomatik düzeltmeye yönlendir")
+        self.chk_heal = QCheckBox(i18n.t("flyout_chk_heal"))
         self.chk_heal.setChecked(settings.get("agent_auto_healing", True))
         self.chk_heal.toggled.connect(lambda v: settings.set("agent_auto_healing", v))
         layout.addWidget(self.chk_heal)
@@ -421,25 +749,73 @@ You have full access to a native Linux 64-bit environment, a high-performance QS
         layout.addStretch()
         return w
 
+    def _on_max_turns_changed(self, val):
+        self.lbl_max_turns.setText(i18n.t("flyout_max_turns").replace("{val}", str(val)))
+        settings.set("max_agent_turns", val)
+
+    def _on_idle_sec_changed(self, val):
+        self.lbl_idle_sec.setText(i18n.t("flyout_idle_sec").replace("{val}", str(val)))
+        settings.set("idle_return_seconds", val)
+
+    def _detect_linux_hardware_summary(self):
+        cpu_name = "Linux x86_64 CPU"
+        cores = os.cpu_count() or 8
+        total_ram = "--"
+        gpu_info = i18n.t("hw_gpu_active")
+        try:
+            with open("/proc/cpuinfo", "r") as f:
+                for line in f:
+                    if "model name" in line:
+                        cpu_name = line.split(":", 1)[1].strip()
+                        break
+        except Exception:
+            pass
+        try:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        total_ram = f"{round(kb / (1024 * 1024), 1)} GB"
+                        break
+        except Exception:
+            pass
+        try:
+            res = subprocess.run(["lspci"], capture_output=True, text=True, timeout=1.5)
+            vga = [l.split(": ", 1)[-1] for l in res.stdout.splitlines() if "VGA" in l or "Display" in l or "3D" in l]
+            if vga:
+                gpu_info = " / ".join(vga[:2])
+        except Exception:
+            pass
+
+        return (
+            f"{i18n.t('hw_cpu')} {cpu_name} ({cores} Thread)<br>"
+            f"{i18n.t('hw_ram')} {total_ram}<br>"
+            f"{i18n.t('hw_gpu')} {gpu_info}<br>"
+            f"{i18n.t('hw_env')}"
+        )
+
     def _build_page_workspace(self):
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(14)
 
-        lbl = QLabel("Proje & Çalışma Alanı")
-        lbl.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
-        layout.addWidget(lbl)
+        self.lbl_ws_title = QLabel(i18n.t("flyout_ws_title"))
+        self.lbl_ws_title.setWordWrap(True)
+        self.lbl_ws_title.setStyleSheet("color: #38bdf8; font-size: 15px; font-weight: bold;")
+        layout.addWidget(self.lbl_ws_title)
 
-        layout.addWidget(QLabel("Varsayılan Proje Dizini:"))
+        self.lbl_ws_dir = QLabel(i18n.t("flyout_ws_default_dir"))
+        layout.addWidget(self.lbl_ws_dir)
         self.txt_ws = QLineEdit(settings.get("default_workspace"))
         self.txt_ws.setFixedHeight(34)
         self.txt_ws.textChanged.connect(lambda t: settings.set("default_workspace", t.strip()))
         layout.addWidget(self.txt_ws)
 
-        hw_info = QLabel("⚙️ <b>Sistem:</b> Linux (Native 64-bit PTY)<br>🎮 <b>GPU / VRAM:</b> Açık (Hardware Acceleration)")
-        hw_info.setStyleSheet("background: rgba(125, 125, 125, 0.1); border-radius: 6px; padding: 12px; font-size: 12px;")
-        layout.addWidget(hw_info)
+        self.hw_info = QLabel(self._detect_linux_hardware_summary())
+        self.hw_info.setWordWrap(True)
+        self.hw_info.setStyleSheet("background: #18181b; border: 1px solid #2f2f38; border-radius: 8px; padding: 12px; font-size: 12px; line-height: 1.5;")
+        layout.addWidget(self.hw_info)
 
         layout.addStretch()
         return w
@@ -458,8 +834,8 @@ You have full access to a native Linux 64-bit environment, a high-performance QS
         ep = self.txt_endpoint.text().strip()
 
         self.btn_scan.setEnabled(False)
-        self.btn_scan.setText("Aranıyor...")
-        self.lbl_status.setText("● Bağlanıyor...")
+        self.btn_scan.setText(i18n.t("flyout_btn_scanning"))
+        self.lbl_status.setText(i18n.t("flyout_status_connecting"))
         self.lbl_status.setStyleSheet("color: #facc15; font-size: 12px;")
 
         self.worker = ModelScannerWorker(p, ep)
@@ -468,11 +844,12 @@ You have full access to a native Linux 64-bit environment, a high-performance QS
 
     def _on_scan_result(self, provider, models, is_online):
         self.btn_scan.setEnabled(True)
-        self.btn_scan.setText("🔍 Modelleri Tara")
+        self.btn_scan.setText(i18n.t("flyout_btn_scan"))
         self.cb_models.clear()
 
         if is_online:
-            self.lbl_status.setText(f"● Çevrimiçi ({len(models)} model)")
+            online_text = i18n.t("flyout_status_online").replace("{count}", str(len(models)))
+            self.lbl_status.setText(online_text)
             self.lbl_status.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: bold;")
             if models:
                 self.cb_models.addItems(models)
@@ -483,11 +860,15 @@ You have full access to a native Linux 64-bit environment, a high-performance QS
                     self.cb_models.setCurrentIndex(0)
                     settings.set("selected_model", models[0])
             else:
-                self.cb_models.addItem("Sunucu açık fakat model yüklü değil")
+                self.cb_models.addItem(i18n.t("flyout_server_no_models"))
         else:
-            self.lbl_status.setText("● Sunucu Kapalı")
+            self.lbl_status.setText(i18n.t("flyout_status_server_down"))
             self.lbl_status.setStyleSheet("color: #ef4444; font-size: 12px;")
-            self.cb_models.addItem("Bağlantı kurulamadı")
+            self.cb_models.addItem(i18n.t("flyout_conn_failed"))
+
+        main_w = self.window()
+        if hasattr(main_w, "chat_panel") and hasattr(main_w.chat_panel, "sync_server_status"):
+            main_w.chat_panel.sync_server_status(models, is_online)
 
     def toggle_menu(self, target_pos):
         if self.isVisible():
@@ -496,6 +877,9 @@ You have full access to a native Linux 64-bit environment, a high-performance QS
             self.show_menu(target_pos)
 
     def show_menu(self, target_pos):
+        if self.parentWidget():
+            avail_h = self.parentWidget().height() - target_pos.y() - 16
+            self.setFixedSize(680, max(520, min(720, avail_h)))
         self.move(target_pos.x() - 15, target_pos.y())
         self.show()
         self.raise_()

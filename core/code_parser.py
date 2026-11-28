@@ -1,30 +1,215 @@
 import re
 import json
+import difflib
 
 class HybridCodeParser:
     @staticmethod
     def normalize_path(path_str):
         if not path_str:
             return ""
-        clean = str(path_str).strip().strip("'\"`“”«»*")
-        clean = clean.replace("\\", "/")
+        clean = str(path_str).strip().strip("'\"`“”«»*").replace("\\", "/")
         clean = re.sub(r'^(\./|/)+', '', clean)
         clean = re.sub(r'^active-project/', '', clean, flags=re.IGNORECASE)
         return clean.strip()
 
     @staticmethod
     def is_valid_completed_filename(fname):
-        if not fname or len(fname) < 4:
+        if not fname or len(fname) < 3 or "\n" in fname or "\r" in fname:
+            return False
+        if " " in fname or fname.startswith("{") or fname.startswith("["):
             return False
         return bool(re.search(r'\.[a-zA-Z0-9_-]{1,8}$', fname))
 
     @staticmethod
+    def strip_line_numbers(code_str):
+        """Model yanlışlıkla '12 | ' satır numaralarını kopyalarsa otomatik temizler."""
+        if not code_str:
+            return code_str
+        lines = code_str.splitlines()
+        cleaned = []
+        has_numbered = sum(1 for l in lines[:5] if re.match(r'^\s*\d+\s*\|\s?', l))
+        if has_numbered >= 2 or (len(lines) == 1 and re.match(r'^\s*\d+\s*\|\s?', lines[0])):
+            for l in lines:
+                cleaned.append(re.sub(r'^\s*\d+\s*\|\s?', '', l))
+            return "\n".join(cleaned)
+        return code_str
+
+    @staticmethod
+    def smart_replace_code(content, search_str, replace_str):
+        if not content or not search_str:
+            return content
+
+        search_str = HybridCodeParser.strip_line_numbers(search_str)
+        replace_str = HybridCodeParser.strip_line_numbers(replace_str)
+
+        if search_str in content:
+            return content.replace(search_str, replace_str, 1)
+
+        c_norm = content.replace("\r\n", "\n")
+        s_norm = search_str.replace("\r\n", "\n")
+        r_norm = replace_str.replace("\r\n", "\n")
+        if s_norm in c_norm:
+            return c_norm.replace(s_norm, r_norm, 1)
+
+        s_stripped = s_norm.strip()
+        if s_stripped and s_stripped in c_norm:
+            return c_norm.replace(s_stripped, r_norm.strip(), 1)
+
+        s_lines = [l.strip() for l in s_norm.splitlines() if l.strip()]
+        if not s_lines:
+            return content
+
+        c_lines = c_norm.splitlines()
+        start_idx = -1
+        for i, cl in enumerate(c_lines):
+            if cl.strip() == s_lines[0]:
+                match = True
+                for j in range(len(s_lines)):
+                    if i + j >= len(c_lines) or c_lines[i + j].strip() != s_lines[j]:
+                        match = False
+                        break
+                if match:
+                    start_idx = i
+                    break
+
+        if start_idx == -1:
+            # İlk satır ve son satır eşleşmesi ile esnek blok yakalama
+            for i, cl in enumerate(c_lines):
+                if s_lines[0] in cl.strip():
+                    start_idx = i
+                    break
+
+        if start_idx != -1:
+            end_idx = min(len(c_lines), start_idx + len(s_lines))
+            before = c_lines[:start_idx]
+            after = c_lines[end_idx:]
+            rep_lines = r_norm.splitlines()
+            return "\n".join(before + rep_lines + after)
+
+        return content
+
+    @staticmethod
+    def find_search_block_range(orig_code, search_str):
+        """Orijinal kod içinde search_str bloğunun başlangıç ve bitiş satır indekslerini bulur."""
+        if not orig_code or not search_str:
+            return 0, 1
+        search_str = HybridCodeParser.strip_line_numbers(search_str)
+        c_lines = orig_code.replace("\r\n", "\n").splitlines()
+        s_raw_lines = [l for l in search_str.replace("\r\n", "\n").splitlines() if l.strip()]
+        if not s_raw_lines:
+            return 0, 1
+
+        first_clean = s_raw_lines[0].strip()
+        start_idx = 0
+        found = False
+        for i, cl in enumerate(c_lines):
+            if cl.strip() == first_clean:
+                match = True
+                for j in range(min(len(s_raw_lines), 3)):
+                    if i + j >= len(c_lines) or s_raw_lines[j].strip() not in c_lines[i + j].strip():
+                        match = False
+                        break
+                if match:
+                    start_idx = i
+                    found = True
+                    break
+
+        if not found:
+            for i, cl in enumerate(c_lines):
+                if first_clean in cl:
+                    start_idx = i
+                    break
+
+        span = max(1, len(search_str.replace("\r\n", "\n").splitlines()))
+        return start_idx, min(len(c_lines), start_idx + span)
+
+    @staticmethod
+    def build_live_single_view_diff(orig_code, search_str, partial_replace):
+        """
+        Tekil editör görünümünde canlı düzenleme yapılırken:
+        - Yeni yazılan satırları (Yeşil) üstte,
+        - Henüz değiştirilmekte olan eski satırları (Kırmızı) hemen altında tutar.
+        Döndürür: (preview_code, red_line_indices, green_line_indices, active_cursor_line)
+        """
+        if not orig_code or not search_str:
+            return orig_code, [], [], 0
+
+        search_str = HybridCodeParser.strip_line_numbers(search_str)
+        c_lines = orig_code.replace("\r\n", "\n").splitlines()
+        start_idx, end_idx = HybridCodeParser.find_search_block_range(orig_code, search_str)
+        old_block_lines = c_lines[start_idx:end_idx]
+
+        if partial_replace is None:
+            # Henüz sadece search_string akıyor: silinecek/değişecek satırları KIRMIZI işaretle
+            red_lines = list(range(start_idx, end_idx))
+            return orig_code, red_lines, [], max(0, end_idx - 1)
+
+        partial_replace = HybridCodeParser.strip_line_numbers(partial_replace)
+        rep_lines = partial_replace.replace("\r\n", "\n").splitlines()
+
+        # Yeni satırlar (Yeşil) + kalan eski satırlar (Kırmızı) bir arada gösterilir
+        green_count = len(rep_lines)
+        remaining_old = old_block_lines[min(len(old_block_lines), green_count):]
+        if not remaining_old and old_block_lines:
+            # En az 1 satır eski kodu kırmızı referans olarak veya tamamlanan bloğu göster
+            remaining_old = []
+
+        combined = c_lines[:start_idx] + rep_lines + remaining_old + c_lines[end_idx:]
+        green_lines = list(range(start_idx, start_idx + green_count))
+        red_start = start_idx + green_count
+        red_lines = list(range(red_start, red_start + len(remaining_old)))
+        active_line = max(0, (start_idx + green_count - 1) if green_count > 0 else start_idx)
+        return "\n".join(combined), red_lines, green_lines, active_line
+
+    @staticmethod
+    def extract_diff_line_ranges(orig_code, modified_code):
+        orig_lines = orig_code.replace("\r\n", "\n").splitlines()
+        mod_lines = modified_code.replace("\r\n", "\n").splitlines()
+        matcher = difflib.SequenceMatcher(None, orig_lines, mod_lines)
+        deleted_lines = []
+        added_lines = []
+        for tag, alo, ahi, blo, bhi in matcher.get_opcodes():
+            if tag in ('replace', 'delete'):
+                deleted_lines.extend(range(alo, ahi))
+            if tag in ('replace', 'insert'):
+                added_lines.extend(range(blo, bhi))
+        return deleted_lines, added_lines
+
+    @staticmethod
+    def estimate_edit_lines(orig_code, search_str, partial_replace):
+        if not orig_code or not search_str:
+            return [0], [0]
+        start_idx, end_idx = HybridCodeParser.find_search_block_range(orig_code, search_str)
+        del_lines = list(range(start_idx, end_idx))
+        if not partial_replace:
+            return del_lines, []
+        add_count = max(1, len(partial_replace.replace("\r\n", "\n").splitlines()))
+        add_lines = list(range(start_idx, start_idx + add_count))
+        return del_lines, add_lines
+
+    @staticmethod
+    def extract_xml_param(raw_str, param_name):
+        pattern = rf'<(?:parameter|param|arg)[^>]*?(?:name=[\'"]?)?{re.escape(param_name)}[\'"]?>\s?(.*?)(?:</(?:parameter|param|arg)>|</function>|</tool_call>|$)'
+        m = re.search(pattern, raw_str, re.DOTALL | re.IGNORECASE)
+        if m:
+            val = m.group(1)
+            if val.startswith("\n"):
+                val = val[1:]
+            return val
+        return None
+
+    @staticmethod
     def extract_partial_json_string(raw_str, key):
+        xml_val = HybridCodeParser.extract_xml_param(raw_str, key)
+        if xml_val is not None:
+            return xml_val
+
         pattern = rf'"{re.escape(key)}"\s*:\s*"'
         match = re.search(pattern, raw_str)
         if not match:
             return None
 
+        is_code_field = key in ("content", "code", "replace_string", "search_string")
         start_idx = match.end()
         result = []
         i = start_idx
@@ -38,17 +223,38 @@ class HybridCodeParser:
                     if nxt == 'n': result.append('\n')
                     elif nxt == 'r': result.append('\r')
                     elif nxt == 't': result.append('\t')
-                    else: result.append(nxt)
+                    elif nxt == '"': result.append('"')
+                    elif nxt == '\\': result.append('\\')
+                    elif nxt == '/': result.append('/')
+                    elif nxt == 'u' and i + 5 < n:
+                        try:
+                            result.append(chr(int(raw_str[i+2:i+6], 16)))
+                            i += 6
+                            continue
+                        except Exception:
+                            result.append(nxt)
+                    else:
+                        result.append(nxt)
                     i += 2
                     continue
                 else:
                     break
             elif ch == '"':
                 rest = raw_str[i + 1:].lstrip()
-                if not rest or rest.startswith(('}', ',', '[/TOOL]', '</tool_call>')):
-                    break
-                result.append('"')
-                i += 1
+                if is_code_field:
+                    if not rest:
+                        break
+                    if re.match(r'^,\s*"(?:file_path|path|filename|content|code|search_string|replace_string)"\s*:', rest):
+                        break
+                    if re.match(r'^\}\s*\}?\s*(?:\[/TOOL\]|</tool_call>|```|\[TOOL:|<tool_call>|$)', rest):
+                        break
+                    result.append('"')
+                    i += 1
+                else:
+                    if not rest or rest.startswith(('}', ',', '[/TOOL]', '</tool_call>')):
+                        break
+                    result.append('"')
+                    i += 1
             else:
                 result.append(ch)
                 i += 1
@@ -56,29 +262,57 @@ class HybridCodeParser:
         return "".join(result)
 
     @staticmethod
-    def extract_live_streaming_file(raw_response):
+    def extract_live_streaming_tool(raw_response):
+        if "<CODE_EDIT>" in raw_response:
+            last_edit = raw_response.rfind("<CODE_EDIT>")
+            sub = raw_response[last_edit:]
+            if "</CODE_EDIT>" not in sub:
+                fp_m = re.search(r'<FILE_PATH>(.*?)(?:</FILE_PATH>|$)', sub, re.DOTALL)
+                search_m = re.search(r'<SEARCH>(.*?)(?:</SEARCH>|$)', sub, re.DOTALL)
+                replace_m = re.search(r'<REPLACE>(.*?)(?:</REPLACE>|$)', sub, re.DOTALL)
+                if fp_m:
+                    norm_fp = HybridCodeParser.normalize_path(fp_m.group(1))
+                    if HybridCodeParser.is_valid_completed_filename(norm_fp):
+                        s_str = search_m.group(1).strip("\r\n") if search_m else ""
+                        r_str = replace_m.group(1).strip("\r\n") if replace_m else None
+                        return "edit_file", norm_fp, (s_str, r_str)
+
         last_tool_pos = max(
             raw_response.rfind("[TOOL:"),
             raw_response.rfind("<tool_call>"),
-            raw_response.rfind('"tool"')
+            raw_response.rfind("<function=")
         )
         if last_tool_pos != -1:
             sub = raw_response[last_tool_pos:]
-            if "[/TOOL]" not in sub and "</tool_call>" not in sub:
+            if "[/TOOL]" not in sub and "</tool_call>" not in sub and "</function>" not in sub:
+                is_edit = any(k in sub for k in (
+                    "[TOOL: edit_file", '"name": "edit_file"', '"name":"edit_file"',
+                    "<function=edit_file", '"tool": "edit_file"', '"search_string"'
+                ))
+                is_create = any(k in sub for k in (
+                    "[TOOL: create_file", '"name": "create_file"', '"name":"create_file"',
+                    "<function=create_file", '"tool": "create_file"', '"content"'
+                )) and not is_edit
+
                 fpath = (
                     HybridCodeParser.extract_partial_json_string(sub, "file_path")
                     or HybridCodeParser.extract_partial_json_string(sub, "path")
                     or HybridCodeParser.extract_partial_json_string(sub, "filename")
                 )
-                content = (
-                    HybridCodeParser.extract_partial_json_string(sub, "content")
-                    or HybridCodeParser.extract_partial_json_string(sub, "code")
-                    or HybridCodeParser.extract_partial_json_string(sub, "replace_string")
-                )
+
                 if fpath:
                     norm = HybridCodeParser.normalize_path(fpath)
                     if HybridCodeParser.is_valid_completed_filename(norm):
-                        return norm, (content if content is not None else "")
+                        if is_edit:
+                            s_str = HybridCodeParser.extract_partial_json_string(sub, "search_string") or ""
+                            r_str = HybridCodeParser.extract_partial_json_string(sub, "replace_string")
+                            return "edit_file", norm, (s_str, r_str)
+                        elif is_create:
+                            content = (
+                                HybridCodeParser.extract_partial_json_string(sub, "content")
+                                or HybridCodeParser.extract_partial_json_string(sub, "code")
+                            )
+                            return "create_file", norm, (content if content is not None else "")
 
         fence_matches = list(re.finditer(r'```(\w+)?(?:[ \t]+([^\n`]+))?\n', raw_response))
         if fence_matches:
@@ -86,7 +320,7 @@ class HybridCodeParser:
             after_fence = raw_response[last_m.end():]
             if "```" not in after_fence:
                 lang = (last_m.group(1) or "").lower()
-                if lang != "json":
+                if lang not in ("json", "bash", "sh", "shell", "text"):
                     header_path = (last_m.group(2) or "").strip()
                     if not header_path:
                         before_text = raw_response[:last_m.start()]
@@ -94,42 +328,28 @@ class HybridCodeParser:
                     if header_path:
                         norm = HybridCodeParser.normalize_path(header_path)
                         if HybridCodeParser.is_valid_completed_filename(norm):
-                            return norm, after_fence
+                            return "create_file", norm, after_fence
 
-        return None, None
+        return None, None, None
 
     @staticmethod
     def _find_filename_before_block(before_text, lang):
         lines = [l.strip() for l in before_text.splitlines() if l.strip()][-4:]
         for line in reversed(lines):
-            m = re.search(r'(?:[\*`#]+|\b(?:DOSYA|FILE|File|Dosya):\s*)([a-zA-Z0-9_\-\./]+\.[a-zA-Z0-9]+)', line)
+            m = re.search(r'(?:[\*`#\'"]+|\b(?:DOSYA|FILE|File|Dosya|Sayfa):\s*)([a-zA-Z0-9_\-\./]+\.[a-zA-Z0-9]+)', line)
             if m:
                 return m.group(1)
         default_map = {
             "html": "index.html", "css": "styles.css", "js": "script.js",
-            "javascript": "script.js", "python": "main.py", "py": "main.py"
+            "javascript": "script.js", "python": "main.py", "py": "main.py",
+            "cpp": "main.cpp", "c": "main.c", "ino": "sketch.ino"
         }
         return default_map.get(lang, "")
 
     @staticmethod
-    def compress_assistant_response_for_history(text):
-        def replace_content(match):
-            prefix = match.group(1)
-            suffix = match.group(2)
-            return f'{prefix}"(bu dosyanın kodları başarıyla diske yazıldı)"{suffix}'
-
-        compressed = re.sub(
-            r'("content"\s*:\s*")(?:[^"\\]|\\.)*(")',
-            replace_content,
-            text,
-            flags=re.DOTALL
-        )
-        return compressed
-
-    @staticmethod
     def parse_all_actions(text):
         calls = []
-        seen_files = set()
+        seen_create_files = set()
 
         def add_call(t_name, args_dict):
             if not t_name or not isinstance(args_dict, dict):
@@ -140,52 +360,73 @@ class HybridCodeParser:
                 )
                 cnt = args_dict.get("content") if "content" in args_dict else args_dict.get("code", "")
                 if fp and isinstance(cnt, str) and HybridCodeParser.is_valid_completed_filename(fp):
-                    seen_files.add(fp)
+                    seen_create_files.add(fp)
                     calls.append(("create_file", {"file_path": fp, "content": cnt}))
                     return
+            elif t_name == "edit_file":
+                fp = HybridCodeParser.normalize_path(
+                    args_dict.get("file_path") or args_dict.get("path") or args_dict.get("filename") or ""
+                )
+                s_str = args_dict.get("search_string", "")
+                r_str = args_dict.get("replace_string", "")
+                if fp and s_str:
+                    calls.append(("edit_file", {
+                        "file_path": fp,
+                        "search_string": HybridCodeParser.strip_line_numbers(s_str),
+                        "replace_string": HybridCodeParser.strip_line_numbers(r_str)
+                    }))
+                    return
             calls.append((t_name, args_dict))
+
+        edit_pattern = re.compile(
+            r'<CODE_EDIT>\s*<FILE_PATH>(.*?)</FILE_PATH>\s*<SEARCH>(.*?)</SEARCH>\s*<REPLACE>(.*?)</REPLACE>\s*</CODE_EDIT>',
+            re.DOTALL
+        )
+        for m in edit_pattern.finditer(text):
+            fp = HybridCodeParser.normalize_path(m.group(1))
+            search_str = m.group(2).strip("\n\r")
+            replace_str = m.group(3).strip("\n\r")
+            if fp and search_str:
+                add_call("edit_file", {
+                    "file_path": fp,
+                    "search_string": search_str,
+                    "replace_string": replace_str
+                })
 
         tag_pattern = re.compile(r'\[TOOL:\s*(\w+)\](.*?)(?:\[/TOOL\]|(?=\[TOOL:)|$)', re.DOTALL)
         for m in tag_pattern.finditer(text):
             t_name = m.group(1).strip()
             raw_json = m.group(2).strip()
-            parsed = HybridCodeParser._robust_json_parse(t_name, raw_json)
+            parsed = HybridCodeParser._robust_json_parse(raw_json)
             if parsed:
                 add_call(t_name, parsed)
 
         tc_pattern = re.compile(r'<tool_call>(.*?)(?:</tool_call>|$)', re.DOTALL)
         for m in tc_pattern.finditer(text):
-            raw_json = m.group(1).strip()
-            try:
-                d = json.loads(raw_json)
-                t_name = d.get("name") or d.get("tool")
-                args = d.get("arguments") or d.get("parameters") or d
-                if isinstance(args, str):
-                    args = json.loads(args)
-                add_call(t_name, args)
-            except Exception:
-                t_name = HybridCodeParser.extract_partial_json_string(raw_json, "name") or HybridCodeParser.extract_partial_json_string(raw_json, "tool")
-                if t_name:
-                    parsed = HybridCodeParser._robust_json_parse(t_name, raw_json)
-                    if parsed:
-                        add_call(t_name, parsed)
+            raw_body = m.group(1).strip()
+            fn_xml = re.search(r'<function=(\w+)>(.*?)(?:</function>|$)', raw_body, re.DOTALL)
+            if fn_xml:
+                t_name = fn_xml.group(1).strip()
+                parsed = HybridCodeParser._robust_json_parse(fn_xml.group(2))
+                if parsed:
+                    add_call(t_name, parsed)
+                continue
 
-        json_blocks = re.findall(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
-        for jb in json_blocks:
-            if '"tool"' in jb or '"name"' in jb or '"file_path"' in jb:
-                try:
-                    d = json.loads(jb)
-                    t_name = d.get("tool") or d.get("name") or ("create_file" if "content" in d else "")
-                    args = d.get("arguments") or d.get("parameters") or d
-                    add_call(t_name, args)
-                except Exception:
-                    t_name = HybridCodeParser.extract_partial_json_string(jb, "tool") or "create_file"
-                    parsed = HybridCodeParser._robust_json_parse(t_name, jb)
-                    if parsed:
-                        add_call(t_name, parsed)
+            parsed = HybridCodeParser._robust_json_parse(raw_body)
+            if parsed:
+                t_name = parsed.get("name") or parsed.get("tool")
+                args = parsed.get("arguments") or parsed.get("parameters") or parsed
+                if isinstance(args, str):
+                    args = HybridCodeParser._robust_json_parse(args) or {}
+                if not t_name:
+                    if "search_string" in args: t_name = "edit_file"
+                    elif "content" in args: t_name = "create_file"
+                    elif "command" in args: t_name = "execute_command"
+                add_call(t_name, args)
 
         clean_for_md = re.sub(r'\[TOOL:\s*\w+\].*?(?:\[/TOOL\]|$)', '', text, flags=re.DOTALL)
         clean_for_md = re.sub(r'<tool_call>.*?(?:</tool_call>|$)', '', clean_for_md, flags=re.DOTALL)
+        clean_for_md = re.sub(r'<CODE_EDIT>.*?</CODE_EDIT>', '', clean_for_md, flags=re.DOTALL)
 
         md_pattern = re.compile(r'```(\w+)(?:[ \t]+([^\n`]+))?\n(.*?)```', re.DOTALL)
         for m in md_pattern.finditer(clean_for_md):
@@ -198,24 +439,34 @@ class HybridCodeParser:
                 before_text = clean_for_md[:m.start()]
                 header_path = HybridCodeParser._find_filename_before_block(before_text, lang)
             norm_p = HybridCodeParser.normalize_path(header_path)
-            if norm_p and norm_p not in seen_files and HybridCodeParser.is_valid_completed_filename(norm_p) and len(code_body.strip()) > 10:
+            if norm_p and norm_p not in seen_create_files and HybridCodeParser.is_valid_completed_filename(norm_p) and len(code_body.strip()) > 10:
                 add_call("create_file", {"file_path": norm_p, "content": code_body})
 
         return calls
 
     @staticmethod
-    def _robust_json_parse(tool_name, raw_json):
+    def _robust_json_parse(raw_json):
         try:
             d = json.loads(raw_json)
             if isinstance(d, dict):
-                if "arguments" in d and isinstance(d["arguments"], dict):
-                    return d["arguments"]
-                return d
+                if "name" in d or "tool" in d:
+                    return d
+                return d.get("arguments", d)
         except Exception:
             pass
 
         extracted = {}
-        for key in ("file_path", "path", "filename", "content", "code", "search_string", "replace_string", "command", "query"):
+        fn_m = re.search(r'"(?:name|tool)"\s*:\s*"([^"]+)"', raw_json) or re.search(r'<function=(\w+)>', raw_json)
+        if fn_m:
+            extracted["name"] = fn_m.group(1)
+
+        for key in (
+            "project_name", "project_type", "title", "file_path", "save_path", "path", "filename",
+            "old_path", "new_path", "source_path", "dest_path", "sub_dir", "content", "code",
+            "search_string", "replace_string", "command", "query", "search_type", "package_name",
+            "manager", "font_name", "weights", "sound_type", "url", "library_name", "action",
+            "selector", "value", "message"
+        ):
             val = HybridCodeParser.extract_partial_json_string(raw_json, key)
             if val is not None:
                 extracted[key] = val
@@ -229,21 +480,13 @@ class HybridCodeParser:
 
     @staticmethod
     def strip_tools_and_code_for_chat(text):
-        """
-        Sohbet balonundan hem tamamlanmış hem de o an yazılmakta olan yarım [TOOL:...
-        veya <tool_call> bloklarını tamamen temizler! Asla sızıntı yapmaz.
-        """
-        # 1. Tamamlanmış veya devam eden [TOOL:... bloklarını sil
-        s = re.sub(r'\[TOOL:.*?(?:\[/TOOL\]|$)', '', text, flags=re.DOTALL)
-        # 2. Henüz yazılmakta olan yarım '[', '[T', '[TOO', '[TOOL' kuyruklarını gizle
-        s = re.sub(r'\[(?:T(?:O(?:O(?:L)?)?)?)?$', '', s)
-        # 3. <tool_call> bloklarını sil
-        s = re.sub(r'<tool_call>.*?(?:</tool_call>|$)', '', s, flags=re.DOTALL)
-        s = re.sub(r'<(?:t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?)?$', '', s)
-        # 4. JSON tool bloklarını ve büyük kod bloklarını sil
-        s = re.sub(r'```(?:json)?\s*\{\s*"(?:tool|name)".*?(?:```|$)', '', s, flags=re.DOTALL)
-        def replace_large_code(m):
-            return "" if len(m.group(0).splitlines()) > 5 else m.group(0)
-        s = re.sub(r'```\w*.*?```', replace_large_code, s, flags=re.DOTALL)
-        s = re.sub(r'```\w*[^\n]*\n.*$', '', s, flags=re.DOTALL)
+        """Sohbet baloncuğuna hiçbir araç çağrısının veya kod bloğunun (akış esnasında bile) sızmamasını sağlar."""
+        s = re.sub(r'\[TOOL\b.*?(?:\[/TOOL\]|$)', '', text, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(r'<tool_call\b.*?(?:</tool_call>|$)', '', s, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(r'<function\b.*?(?:</function>|$)', '', s, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(r'<CODE_EDIT\b.*?(?:</CODE_EDIT>|$)', '', s, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(r'```.*?(?:```|$)', '', s, flags=re.DOTALL)
+        # Akış sonunda henüz birkaç harfi yazılmış kısmi etiket başlangıçlarını temizle
+        s = re.sub(r'(?:\[[T]?[O]?[O]?[L]?[^\]]*|<[t]?[o]?[o]?[l]?[^>]*|<[f]?[u]?[n]?[c]?[^>]*|<[C]?[O]?[D]?[E]?[^>]*|`{1,3}\w*)\s*$', '', s)
+        s = re.sub(r'\n{3,}', '\n\n', s)
         return s.strip()
