@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import hashlib
 import shutil
 import tempfile
 import subprocess
@@ -29,7 +30,7 @@ def get_current_version():
                     return v
         except Exception:
             pass
-    return "1.0.1"
+    return "1.1.0"
 
 
 def parse_version(ver_str):
@@ -68,6 +69,32 @@ def detect_preferred_package_format():
     return "tar.gz"
 
 
+def compute_file_sha256(file_path):
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def parse_sha256sums_text(text, asset_name):
+    """SHA256SUMS.txt içinden hedef dosya adına ait 64 karakterlik hex özeti bulur."""
+    target = os.path.basename(str(asset_name or "")).strip()
+    if not target or not text:
+        return None
+    for raw_line in str(text).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r'^([0-9a-fA-F]{64})\s+\*?(.+)$', line)
+        if m:
+            digest = m.group(1).lower()
+            fname = os.path.basename(m.group(2).strip())
+            if fname == target:
+                return digest
+    return None
+
+
 class UpdateCheckWorker(QThread):
     check_finished = pyqtSignal(dict)
 
@@ -83,6 +110,7 @@ class UpdateCheckWorker(QThread):
             "release_notes": "",
             "asset_name": "",
             "asset_url": "",
+            "checksum_url": "",
             "pkg_format": pkg_fmt,
             "error": ""
         }
@@ -109,6 +137,13 @@ class UpdateCheckWorker(QThread):
             result["has_update"] = parse_version(latest_ver) > parse_version(current_ver)
 
             assets = data.get("assets") or []
+            for asset in assets:
+                aname = str(asset.get("name") or "").lower()
+                aurl = str(asset.get("browser_download_url") or "")
+                if aname in ("sha256sums.txt", "sha256sums") and aurl:
+                    result["checksum_url"] = aurl
+                    break
+
             preferred_exts = {
                 "deb": (".deb", ".tar.gz"),
                 "rpm": (".rpm", ".tar.gz"),
@@ -138,11 +173,12 @@ class UpdateInstallWorker(QThread):
     status_changed = pyqtSignal(str)
     install_finished = pyqtSignal(bool, str, str)  # success, status_code, detail
 
-    def __init__(self, asset_url, asset_name, pkg_format):
+    def __init__(self, asset_url, asset_name, pkg_format, checksum_url=""):
         super().__init__()
         self.asset_url = asset_url
-        self.asset_name = asset_name
+        self.asset_name = os.path.basename(str(asset_name or ""))
         self.pkg_format = pkg_format
+        self.checksum_url = checksum_url or ""
 
     def run(self):
         try:
@@ -167,6 +203,25 @@ class UpdateInstallWorker(QThread):
 
             os.chmod(target_path, 0o644)
             self.progress_changed.emit(100)
+
+            if self.checksum_url:
+                self.status_changed.emit("verifying")
+                cs_resp = requests.get(self.checksum_url, headers=headers, timeout=10)
+                cs_resp.raise_for_status()
+                expected_sha = parse_sha256sums_text(cs_resp.text, self.asset_name)
+                if expected_sha:
+                    actual_sha = compute_file_sha256(target_path)
+                    if actual_sha != expected_sha:
+                        try:
+                            os.remove(target_path)
+                        except OSError:
+                            pass
+                        self.install_finished.emit(
+                            False,
+                            "checksum_mismatch",
+                            f"SHA256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)"
+                        )
+                        return
 
             if self.pkg_format == "deb" and shutil.which("pkexec") and shutil.which("apt-get"):
                 self.status_changed.emit("installing")

@@ -92,17 +92,125 @@ DEEP_TELEMETRY_INJECTOR = """
 """
 
 class PreviewBundler:
+    _IGNORED_DIRS = {"venv", ".venv", ".git", "node_modules", "__pycache__", "dist", "build", ".snapshots", "target"}
+
+    @staticmethod
+    def _read_source_text(full_path):
+        """
+        Kaynak dosyayı BOM-farkında (UTF-8 / UTF-16) okur.
+        Döndürür: (text, is_binary)
+        Gerçek ikili / bozuk / şifreli dosyaları tespit edip Babel'e ham çöp gitmesini önler.
+        """
+        with open(full_path, "rb") as bf:
+            raw = bf.read()
+        if not raw:
+            return "", False
+
+        # UTF-16 BOM kontrolü
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                return raw.decode("utf-16"), False
+            except UnicodeDecodeError:
+                return None, True
+
+        # UTF-8 / UTF-8-SIG kontrolü: ham null baytı varsa ikili dosyadır
+        if b"\x00" in raw:
+            return None, True
+
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+            sample = text[:2048]
+            bad = sum(1 for ch in sample if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\t\n\r"))
+            if sample and (bad / len(sample)) > 0.12:
+                return None, True
+            return text, False
+
+        sample = text[:2048]
+        ctrl = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\t\n\r")
+        if sample and (ctrl / len(sample)) > 0.08:
+            return None, True
+        return text, False
+
+    @staticmethod
+    def _parse_index_html_hints(project_dir):
+        """index.html içinden giriş script yolunu (<script type='module' src=...>), root id'sini ve dış font/link etiketlerini çıkarır."""
+        hints = {"entry": "", "root_id": "root", "head_links": []}
+        index_path = os.path.join(project_dir, "index.html")
+        if not os.path.isfile(index_path):
+            return hints
+        try:
+            html, is_bin = PreviewBundler._read_source_text(index_path)
+            if is_bin or not html:
+                return hints
+
+            m_entry = re.search(
+                r'<script[^>]*type=["\']module["\'][^>]*src=["\']([^"\']+)["\']',
+                html,
+                re.IGNORECASE,
+            ) or re.search(
+                r'<script[^>]*src=["\']([^"\']+\.(?:tsx?|jsx?))["\']',
+                html,
+                re.IGNORECASE,
+            )
+            if m_entry:
+                src = m_entry.group(1).strip()
+                if not src.startswith(("http://", "https://")):
+                    src = re.sub(r'^(\./|/)+', '', src)
+                    hints["entry"] = re.sub(r'\.(?:tsx?|jsx?)$', '', src)
+
+            m_root = re.search(r'<div[^>]+id=["\'](root|app|mount)["\']', html, re.IGNORECASE)
+            if m_root:
+                hints["root_id"] = m_root.group(1)
+
+            for lnk in re.findall(r'<link[^>]+href=["\']https?://[^"\']+["\'][^>]*>', html, re.IGNORECASE):
+                hints["head_links"].append(lnk)
+        except Exception:
+            pass
+        return hints
+
+    @staticmethod
+    def _detect_path_aliases(project_dir):
+        """tsconfig.json içindeki path alias'larını (örn. '@/*' -> './src/*' veya './*') okur."""
+        aliases = {}
+        tsconfig_path = os.path.join(project_dir, "tsconfig.json")
+        if os.path.isfile(tsconfig_path):
+            try:
+                txt, is_bin = PreviewBundler._read_source_text(tsconfig_path)
+                if not is_bin and txt:
+                    # JSONC yorumlarını ve trailing comma'ları temizle
+                    clean = re.sub(r'//.*', '', txt)
+                    clean = re.sub(r'/\*.*?\*/', '', clean, flags=re.DOTALL)
+                    clean = re.sub(r',\s*([}\]])', r'\1', clean)
+                    cfg = json.loads(clean)
+                    paths = (cfg.get("compilerOptions") or {}).get("paths") or {}
+                    for alias_pat, targets in paths.items():
+                        if isinstance(targets, list) and targets:
+                            prefix = alias_pat.rstrip("*")
+                            target = str(targets[0]).rstrip("*").lstrip("./")
+                            if prefix:
+                                aliases[prefix] = target
+            except Exception:
+                pass
+        if "@/" not in aliases:
+            aliases["@/"] = "src/" if os.path.isdir(os.path.join(project_dir, "src")) else ""
+        return aliases
+
     @staticmethod
     def detect_project_type(project_dir):
         if not os.path.exists(project_dir):
             return "empty"
 
         files = []
-        for root, _, f_names in os.walk(project_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__"]):
-                continue
+        js_ts_paths = []
+        for root, dirs, f_names in os.walk(project_dir):
+            dirs[:] = [d for d in dirs if d not in PreviewBundler._IGNORED_DIRS]
             for f in f_names:
-                files.append(f.lower())
+                fl = f.lower()
+                files.append(fl)
+                if fl.endswith((".js", ".ts")) and not fl.endswith(".d.ts"):
+                    js_ts_paths.append(os.path.join(root, f))
 
         if any(f.endswith(".php") for f in files):
             return "php"
@@ -110,21 +218,43 @@ class PreviewBundler:
         if any(f.endswith((".tsx", ".jsx")) for f in files):
             return "react"
 
-        for root, _, f_names in os.walk(project_dir):
-            for f in f_names:
-                if f.endswith((".js", ".ts")):
-                    try:
-                        with open(os.path.join(root, f), "r", encoding="utf-8", errors="ignore") as fo:
-                            c = fo.read(1500)
-                            if "from 'react'" in c or 'from "react"' in c or "from 'three'" in c or 'from "three"' in c:
-                                return "react"
-                    except Exception:
-                        pass
+        for full_p in js_ts_paths:
+            try:
+                c, is_bin = PreviewBundler._read_source_text(full_p)
+                if not is_bin and c:
+                    head = c[:1500]
+                    if "from 'react'" in head or 'from "react"' in head or "from 'three'" in head or 'from "three"' in head:
+                        return "react"
+            except Exception:
+                pass
 
         if "index.html" in files or any(f.endswith(".html") for f in files):
             return "vanilla"
 
         return "generic"
+
+    _CLASS_ATTR_RE = re.compile(r'class\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+    _TAILWIND_TOKEN_RE = re.compile(
+        r'^(?:'
+        r'(?:sm|md|lg|xl|2xl|hover|focus|active|dark):[a-z0-9\[\]/_:-]+'
+        r'|(?:bg|text|border|ring|from|via|to)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|white|black)(?:-\d{2,3})?(?:/\d+)?'
+        r'|(?:grid-cols-\d+|space-[xy]-\d+|gap-\d+|p[xytrbl]?-\d+|m[xytrbl]?-\d+|w-(?:\d+|full|screen)|h-(?:\d+|full|screen)|rounded-(?:sm|md|lg|xl|2xl|full)|shadow-(?:sm|md|lg|xl|2xl)|text-(?:xs|sm|base|lg|xl|2xl|3xl|4xl)|font-(?:medium|semibold|bold|extrabold)|items-center|justify-(?:between|center|around))'
+        r')$',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _uses_tailwind_utilities(cls, html_content):
+        if "cdn.tailwindcss.com" in html_content or "@tailwindcss" in html_content:
+            return False
+        tw_hits = 0
+        for class_val in cls._CLASS_ATTR_RE.findall(html_content):
+            for tok in class_val.split():
+                if cls._TAILWIND_TOKEN_RE.match(tok):
+                    tw_hits += 1
+                    if tw_hits >= 2:
+                        return True
+        return False
 
     @staticmethod
     def bundle_workspace(project_dir):
@@ -140,7 +270,7 @@ class PreviewBundler:
                     with open(index_path, "r", encoding="utf-8", errors="replace") as f:
                         html_content = f.read()
 
-                    if "cdn.tailwindcss.com" not in html_content and "@tailwindcss" not in html_content:
+                    if PreviewBundler._uses_tailwind_utilities(html_content):
                         tailwind_tag = '<script src="https://cdn.tailwindcss.com"></script>\n'
                     else:
                         tailwind_tag = ""
@@ -151,36 +281,48 @@ class PreviewBundler:
                 except Exception as e:
                     return f"<h3>index.html okunamadı: {str(e)}</h3>"
 
-        raw_files = []
         code_files = []
         json_files = []
+        binary_code_files = []
         combined_css = ""
 
+        html_hints = PreviewBundler._parse_index_html_hints(project_dir)
+        path_aliases = PreviewBundler._detect_path_aliases(project_dir)
+
         for root, dirs, files in os.walk(project_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__", "dist", "build"]):
-                continue
-            for f in files:
+            dirs[:] = [d for d in dirs if d not in PreviewBundler._IGNORED_DIRS]
+            for f in sorted(files):
                 full_p = os.path.join(root, f)
                 rel_p = os.path.relpath(full_p, project_dir).replace("\\", "/")
-                
-                if ".config." in f or f.startswith("vite.") or f.startswith("tsconfig") or f.endswith(".lock"):
+                f_low = f.lower()
+
+                if (
+                    ".config." in f_low
+                    or f_low.startswith(("vite.", "tsconfig", "postcss.", "tailwind.", "eslint."))
+                    or f_low.endswith((".lock", ".d.ts", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+                ):
                     continue
 
-                ext = f.split(".")[-1].lower() if "." in f else ""
+                ext = f_low.split(".")[-1] if "." in f_low else ""
+                if ext not in ("js", "ts", "jsx", "tsx", "json", "css"):
+                    continue
                 try:
-                    with open(full_p, "r", encoding="utf-8", errors="replace") as file_obj:
-                        content = file_obj.read()
+                    content, is_bin = PreviewBundler._read_source_text(full_p)
+                    if is_bin:
                         if ext in ("js", "ts", "jsx", "tsx"):
-                            code_files.append({"name": rel_p, "content": content})
-                        elif ext == "json":
-                            json_files.append({"name": rel_p, "content": content})
-                        elif ext == "css":
-                            combined_css += f"\n/* {rel_p} */\n" + content
+                            binary_code_files.append(rel_p)
+                        continue
+                    if ext in ("js", "ts", "jsx", "tsx"):
+                        code_files.append({"name": rel_p, "content": content})
+                    elif ext == "json":
+                        json_files.append({"name": rel_p, "content": content})
+                    elif ext == "css":
+                        combined_css += f"\n/* {rel_p} */\n" + content
                 except Exception:
                     pass
 
         all_code_concat = "\n".join([f["content"] for f in code_files])
-        
+
         imports_map = {
             "react": "https://esm.sh/react@18.2.0",
             "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
@@ -192,10 +334,19 @@ class PreviewBundler:
             imports_map["three"] = "https://esm.sh/three@0.160.0?bundle"
 
         ignored_packages = {"vite", "path", "fs", "url"}
+        alias_prefixes = tuple(path_aliases.keys())
         for f in code_files:
-            matches = re.findall(r'(?:^|;|\{|\}|\n)\s*(?:import|export)\s+(?:(?:[\w*\s{},]+)\s+from\s+)?[\'"]([^\'"]+)[\'"]', f["content"])
+            # Yorum satırlarını ve 'import type' bildirimlerini ayıkla
+            code_no_comments = re.sub(r'//.*', '', f["content"])
+            code_no_comments = re.sub(r'/\*.*?\*/', '', code_no_comments, flags=re.DOTALL)
+            matches = re.findall(
+                r'(?:^|;|\{|\}|\n)\s*(?:import(?!\s+type\b)|export(?!\s+type\b))\s+(?:(?:[\w*\s{},]+)\s+from\s+)?[\'"]([^\'"]+)[\'"]',
+                code_no_comments,
+            )
             for imp in matches:
-                if imp.startswith(".") or imp.endswith(".css") or imp.endswith(".svg") or imp.endswith(".png"):
+                if imp.startswith(".") or imp.startswith("/") or imp.endswith((".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".json")):
+                    continue
+                if alias_prefixes and imp.startswith(alias_prefixes):
                     continue
                 if imp in ignored_packages or imp.startswith("node:") or imp.startswith("vite"):
                     continue
@@ -219,6 +370,11 @@ class PreviewBundler:
 
         safe_code_files = json.dumps(code_files).replace("<", "\\u003c")
         safe_json_files = json.dumps(json_files).replace("<", "\\u003c")
+        safe_binary_files = json.dumps(binary_code_files).replace("<", "\\u003c")
+        safe_aliases = json.dumps(path_aliases).replace("<", "\\u003c")
+        preferred_entry_js = json.dumps(html_hints.get("entry") or "")
+        root_id = html_hints.get("root_id") or "root"
+        extra_head_links = "\n    ".join(html_hints.get("head_links") or [])
         import_map_literal = json.dumps({"imports": imports_map}, indent=4)
 
         return f"""<!DOCTYPE html>
@@ -230,6 +386,7 @@ class PreviewBundler:
 
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="https://unpkg.com/@tailwindcss/browser@4"></script>
+    {extra_head_links}
 
     <style type="text/tailwindcss">
         html {{ color-scheme: dark; }}
@@ -243,7 +400,7 @@ class PreviewBundler:
     {DEEP_TELEMETRY_INJECTOR}
 </head>
 <body>
-    <div id="root"></div>
+    <div id="{root_id}"></div>
 
     <script>
     window.__externals = {{}};
@@ -251,6 +408,10 @@ class PreviewBundler:
     window.__env = {{}};
     window.__codeFiles = {safe_code_files};
     window.__jsonFiles = {safe_json_files};
+    window.__binaryFiles = {safe_binary_files};
+    window.__pathAliases = {safe_aliases};
+    window.__preferredEntry = {preferred_entry_js};
+    window.__rootId = {json.dumps(root_id)};
 
     window.require = function(path, currentPath) {{
         if (path.endsWith('.css')) return {{}};
@@ -309,9 +470,19 @@ class PreviewBundler:
         if (path === 'tailwind-merge') return {{ twMerge: function() {{ return Array.from(arguments).filter(Boolean).join(' '); }} }};
 
         let targetName = path.replace(/\\.(tsx?|jsx?|ts|js|json)$/, '');
-        if (targetName.startsWith('.')) {{
-            const currentDir = currentPath ? currentPath.split('/').slice(0, -1).join('/') : 'src';
-            const parts = (currentDir + '/' + targetName).split('/');
+        if (window.__pathAliases) {{
+            for (const [prefix, repl] of Object.entries(window.__pathAliases)) {{
+                if (targetName.startsWith(prefix)) {{
+                    targetName = (repl + targetName.slice(prefix.length)).replace(/^\\/+/, '');
+                    break;
+                }}
+            }}
+        }}
+        if (targetName.startsWith('/')) {{
+            targetName = targetName.replace(/^\\/+/, '');
+        }} else if (targetName.startsWith('.')) {{
+            const currentDir = currentPath ? currentPath.split('/').slice(0, -1).join('/') : '';
+            const parts = (currentDir ? (currentDir + '/' + targetName) : targetName).split('/');
             const resolved = [];
             for (let p of parts) {{
                 if (p === '..') resolved.pop();
@@ -320,9 +491,23 @@ class PreviewBundler:
             targetName = resolved.join('/');
         }}
 
-        let moduleKey = Object.keys(window.__modules).find(k => k === targetName || k.endsWith('/' + targetName));
+        const modKeys = Object.keys(window.__modules);
+        let moduleKey = modKeys.find(k => k === targetName || k === targetName + '/index');
         if (!moduleKey) {{
-             moduleKey = Object.keys(window.__modules).find(k => k.split('/').pop() === targetName.split('/').pop());
+            moduleKey = modKeys.find(k => k.endsWith('/' + targetName) || k.endsWith('/' + targetName + '/index'));
+        }}
+        if (!moduleKey) {{
+            moduleKey = modKeys.find(k => k.split('/').pop() === targetName.split('/').pop());
+        }}
+
+        if (!moduleKey && Array.isArray(window.__binaryFiles)) {{
+            const binHit = window.__binaryFiles.find(bf => bf.replace(/\\.(tsx?|jsx?|ts|js)$/, '') === targetName || bf.replace(/\\.(tsx?|jsx?|ts|js)$/, '').endsWith('/' + targetName));
+            if (binHit) {{
+                throw new Error(
+                    "İkili / Bozuk / Şifreli Kaynak Dosya: '" + binHit + "' metin (UTF-8 TypeScript) değil! " +
+                    "Dosyayı Kod sekmesinde açıp içeriğinin bozuk veya şifreli olup olmadığını kontrol edin."
+                );
+            }}
         }}
 
         if (moduleKey && window.__modules[moduleKey]) {{
@@ -392,9 +577,13 @@ class PreviewBundler:
             }}
         }});
 
+        if (Array.isArray(window.__binaryFiles) && window.__binaryFiles.length > 0) {{
+            console.error("[BINARY_SOURCE] İkili/bozuk/şifreli kaynak dosyalar atlandı (" + window.__binaryFiles.length + "): " + window.__binaryFiles.join(", "));
+        }}
+
         if (compileErrors.length > 0) {{
             const errorHtml = compileErrors.map(e => "<h3>" + e.file + "</h3><pre>" + e.error.message + "</pre>").join("");
-            document.getElementById('root').innerHTML = '<div style="padding: 20px; color: #f87171; background: #1a1a1c; font-family: monospace; border: 1px solid #dc2626; border-radius: 8px;"><h2>Compilation Errors</h2>' + errorHtml + '</div>';
+            document.getElementById(window.__rootId).innerHTML = '<div style="padding: 20px; color: #f87171; background: #1a1a1c; font-family: monospace; border: 1px solid #dc2626; border-radius: 8px;"><h2>Compilation Errors</h2>' + errorHtml + '</div>';
         }} else {{
             try {{
                 window.__ErrorBoundary = class ErrorBoundary extends window.__externals['react'].Component {{
@@ -414,18 +603,21 @@ class PreviewBundler:
                     }}
                 }};
 
-                if (window.__modules['src/main']) {{
-                    window.require('src/main');
-                }} else if (window.__modules['main']) {{
-                    window.require('main');
-                }} else if (window.__modules['src/index']) {{
-                    window.require('src/index');
-                }} else if (window.__modules['index']) {{
-                    window.require('index');
+                const entryCandidates = [
+                    window.__preferredEntry,
+                    'src/main',
+                    'main',
+                    'src/index',
+                    'index',
+                ].filter(Boolean);
+                const matchedEntry = entryCandidates.find(k => window.__modules[k]);
+
+                if (matchedEntry) {{
+                    window.require(matchedEntry);
                 }} else if (window.__modules['App'] || window.__modules['src/App']) {{
                     const AppMap = window.require(window.__modules['src/App'] ? 'src/App' : 'App');
                     const AppComp = AppMap.default || AppMap.App || Object.values(AppMap)[0];
-                    const rootElement = document.getElementById('root');
+                    const rootElement = document.getElementById(window.__rootId);
                     const ReactDOM = window.__externals['react-dom/client'] || window.__externals['react-dom'];
                     if (rootElement && ReactDOM && ReactDOM.createRoot) {{
                         const root = ReactDOM.createRoot(rootElement);
@@ -434,7 +626,7 @@ class PreviewBundler:
                 }}
             }} catch(e) {{
                 console.error("Startup Runtime Error:", e);
-                document.getElementById('root').innerHTML = '<div style="padding: 20px; color: #f87171; background: #1a1a1c; font-family: monospace; border: 1px solid #dc2626; border-radius: 8px;"><h2>Runtime Error</h2><pre>' + e.message + '</pre></div>';
+                document.getElementById(window.__rootId).innerHTML = '<div style="padding: 20px; color: #f87171; background: #1a1a1c; font-family: monospace; border: 1px solid #dc2626; border-radius: 8px;"><h2>Runtime Error</h2><pre style="white-space: pre-wrap;">' + e.message + '</pre></div>';
             }}
         }}
     }}).catch(err => {{

@@ -4,6 +4,7 @@ import time
 import json
 import math
 import wave
+import shlex
 import struct
 import shutil
 import subprocess
@@ -12,17 +13,22 @@ import urllib.parse
 import glob
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
+from core.settings_manager import settings
 
 DANGEROUS_COMMAND_PATTERNS = [
-    r'\brm\s+-[rfR]{1,3}\s+/\b',
-    r'\brm\s+-[rfR]{1,3}\s+~\b',
+    r'\brm\s+-[a-zA-Z]*[rfR][a-zA-Z]*\s+/(?:\*|\s|$)',
+    r'\brm\s+-[a-zA-Z]*[rfR][a-zA-Z]*\s+~(?:/|\s|$)',
     r'\bmkfs\b',
     r'\bdd\s+if=',
     r':\(\)\s*\{\s*:\|:&\s*\};:',
-    r'\bchmod\s+-R\s+777\s+/\b',
+    r'\bchmod\s+-R\s+777\s+/(?:\s|$)',
     r'\bshutdown\b',
-    r'\breboot\b'
+    r'\breboot\b',
+    r'\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b',
+    r'>\s*/dev/sd[a-z]',
 ]
+
+SHELL_META_RE = re.compile(r'[;&|`$<>()\n\r]')
 
 CDN_LIBRARY_CATALOG = {
     "tailwind": '<script src="https://cdn.tailwindcss.com"></script>',
@@ -51,31 +57,69 @@ CDN_LIBRARY_CATALOG = {
 
 
 class ToolRegistry:
-    def __init__(self, workspace_dir=".", web_engine_view=None, terminal_callback=None, workspace_changed_callback=None):
+    def __init__(
+        self,
+        workspace_dir=".",
+        web_engine_view=None,
+        terminal_callback=None,
+        workspace_changed_callback=None,
+        command_confirm_callback=None,
+        preview_js_callback=None,
+    ):
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.web_engine_view = web_engine_view
         self.terminal_callback = terminal_callback
         self.workspace_changed_callback = workspace_changed_callback
+        self.command_confirm_callback = command_confirm_callback
+        self.preview_js_callback = preview_js_callback
         self.pending_multimodal_files = []
 
     def set_workspace(self, path):
         self.workspace_dir = os.path.abspath(path)
 
+    _FORBIDDEN_ABS_PREFIXES = (
+        "/etc/", "/home/", "/root/", "/usr/", "/var/", "/tmp/",
+        "/opt/", "/proc/", "/sys/", "/dev/", "/boot/", "/lib/", "/sbin/", "/bin/",
+    )
+
     def _resolve_path(self, file_path):
         if not file_path:
             return self.workspace_dir
-        clean = str(file_path).strip().strip("'\"`“”«»*").replace("\\", "/")
-        clean = re.sub(r'^(\./|/)+', '', clean)
-        clean = re.sub(r'^active-project/', '', clean, flags=re.IGNORECASE)
+        raw = str(file_path).strip().strip("'\"`“”«»*").replace("\\", "/")
+        raw = re.sub(r'^active-project/', '', raw, flags=re.IGNORECASE)
 
-        if os.path.isabs(clean):
-            if clean.startswith(self.workspace_dir):
-                return clean
-            ws_base = os.path.basename(self.workspace_dir)
-            if ws_base in clean:
-                sub = clean[clean.find(ws_base) + len(ws_base):].lstrip("/")
-                return os.path.abspath(os.path.join(self.workspace_dir, sub))
-        return os.path.abspath(os.path.join(self.workspace_dir, clean))
+        ws_real = os.path.realpath(self.workspace_dir)
+
+        if os.path.isabs(raw):
+            cand_real = os.path.realpath(raw)
+            try:
+                if os.path.commonpath([ws_real, cand_real]) == ws_real:
+                    return cand_real
+            except ValueError:
+                pass
+
+            if raw in ("/etc", "/home", "/root", "/usr", "/var", "/tmp", "/opt", "/proc", "/sys", "/dev") or raw.startswith(self._FORBIDDEN_ABS_PREFIXES):
+                raise PermissionError(
+                    f"Güvenlik Engeli: '{file_path}' proje dizini dışına erişmeye çalışıyor."
+                )
+
+            # Web-root style path from LLM (e.g. "/index.html" or "/src/App.tsx")
+            clean = re.sub(r'^/+', '', raw)
+            resolved = os.path.realpath(os.path.join(ws_real, clean))
+        else:
+            clean = re.sub(r'^\./+', '', raw)
+            resolved = os.path.realpath(os.path.join(ws_real, clean))
+
+        try:
+            in_workspace = os.path.commonpath([ws_real, resolved]) == ws_real
+        except ValueError:
+            in_workspace = False
+
+        if not in_workspace:
+            raise PermissionError(
+                f"Güvenlik Engeli: '{file_path}' proje dizini dışına erişmeye çalışıyor."
+            )
+        return resolved
 
     # =========================================================================
     # 1. PROJE KLASÖRÜ, DOSYA VE CERRAHİ KOD OPERASYON ARAÇLARI
@@ -193,6 +237,8 @@ class ToolRegistry:
 
     def delete_file(self, file_path):
         full_path = self._resolve_path(file_path)
+        if os.path.realpath(full_path) == os.path.realpath(self.workspace_dir):
+            return "Hata (Güvenlik Engeli): Proje kök dizini silinemez."
         if os.path.exists(full_path):
             if os.path.isdir(full_path):
                 shutil.rmtree(full_path)
@@ -732,11 +778,121 @@ class ToolRegistry:
             out += "\n\n❌ [KIRIK YEREL BAĞLANTILAR / EKSİK DOSYALAR]:\n" + "\n".join(missing_targets[:15])
         else:
             out += "\n\n✓ Tüm yerel sayfa, stil, script ve medya bağlantıları sağlam."
+
+        if self.preview_js_callback:
+            live_js = """
+            (function() {
+                try {
+                    var btns = document.querySelectorAll('button, a.btn, [role="button"]').length;
+                    var inputs = document.querySelectorAll('input, textarea, select').length;
+                    var imgs = Array.from(document.querySelectorAll('img'));
+                    var brokenImgs = imgs.filter(function(i) { return !i.complete || i.naturalWidth === 0; }).map(function(i) { return i.getAttribute('src') || '(empty)'; });
+                    var overflowX = document.documentElement.scrollWidth > window.innerWidth + 8;
+                    return JSON.stringify({
+                        title: document.title || '',
+                        url: window.location.href || '',
+                        viewport: window.innerWidth + 'x' + window.innerHeight,
+                        buttons: btns,
+                        inputs: inputs,
+                        images: imgs.length,
+                        broken_images: brokenImgs.slice(0, 8),
+                        overflow_x: overflowX,
+                        body_text_len: (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0
+                    });
+                } catch (e) {
+                    return JSON.stringify({ error: String(e) });
+                }
+            })();
+            """
+            try:
+                live_raw = self.preview_js_callback(live_js)
+                if live_raw:
+                    live_info = json.loads(live_raw) if isinstance(live_raw, str) else live_raw
+                    if isinstance(live_info, dict) and not live_info.get("error"):
+                        out += (
+                            f"\n\n🌐 [CANLI ÖNİZLEME DOM DURUMU]:\n"
+                            f"- Sayfa: {live_info.get('title') or live_info.get('url')} | Viewport: {live_info.get('viewport')}\n"
+                            f"- Canlı Öğeler: {live_info.get('buttons', 0)} buton, {live_info.get('inputs', 0)} form alanı, "
+                            f"{live_info.get('images', 0)} görsel, {live_info.get('body_text_len', 0)} karakter metin"
+                        )
+                        if live_info.get("overflow_x"):
+                            out += "\n- ⚠️ Yatay taşma (horizontal overflow) tespit edildi!"
+                        if live_info.get("broken_images"):
+                            out += f"\n- ❌ Yüklenemeyen görseller: {', '.join(live_info['broken_images'])}"
+            except Exception:
+                pass
         return out
 
     def simulate_ui_interaction(self, action="inspect", selector="body", value=""):
+        act = (action or "inspect").strip().lower()
+        sel = str(selector or "body")
+        val = str(value or "")
+
+        if self.preview_js_callback:
+            js_code = f"""
+            (function() {{
+                try {{
+                    var act = {json.dumps(act)};
+                    var sel = {json.dumps(sel)};
+                    var val = {json.dumps(val)};
+                    var el = document.querySelector(sel);
+                    if (!el) {{
+                        return JSON.stringify({{ ok: false, error: 'Selector not found: ' + sel }});
+                    }}
+                    var rect = el.getBoundingClientRect();
+                    var beforeText = (el.innerText || el.value || '').trim().slice(0, 200);
+                    if (act === 'click') {{
+                        el.click();
+                    }} else if (act === 'input') {{
+                        el.focus();
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    }} else if (act === 'submit') {{
+                        if (el.tagName === 'FORM') {{
+                            el.requestSubmit ? el.requestSubmit() : el.submit();
+                        }} else {{
+                            var form = el.closest('form');
+                            if (form) {{ form.requestSubmit ? form.requestSubmit() : form.submit(); }}
+                            else {{ el.click(); }}
+                        }}
+                    }}
+                    var afterText = (el.innerText || el.value || '').trim().slice(0, 200);
+                    return JSON.stringify({{
+                        ok: true,
+                        action: act,
+                        selector: sel,
+                        tag: el.tagName.toLowerCase(),
+                        visible: rect.width > 0 && rect.height > 0,
+                        size: Math.round(rect.width) + 'x' + Math.round(rect.height),
+                        before: beforeText,
+                        after: afterText,
+                        html_snippet: (el.outerHTML || '').slice(0, 300)
+                    }});
+                }} catch (e) {{
+                    return JSON.stringify({{ ok: false, error: String(e) }});
+                }}
+            }})();
+            """
+            try:
+                raw = self.preview_js_callback(js_code)
+                if raw:
+                    res = json.loads(raw) if isinstance(raw, str) else raw
+                    if isinstance(res, dict):
+                        if not res.get("ok"):
+                            return f"Hata (Canlı Önizleme UI): {res.get('error', 'Etkileşim başarısız')}"
+                        return (
+                            f"✓ Canlı UI Etkileşimi Başarılı ({res.get('action')} -> '{res.get('selector')}'):\n"
+                            f"- Öğe: <{res.get('tag')}> | Görünür: {res.get('visible')} ({res.get('size')})\n"
+                            f"- Önce: {res.get('before') or '(boş)'}\n"
+                            f"- Sonra: {res.get('after') or '(boş)'}\n"
+                            f"- HTML: {res.get('html_snippet')}"
+                        )
+            except Exception:
+                pass
+
         return (
-            f"✓ UI Etkileşim Simülasyonu ({action} -> '{selector}'): "
+            f"✓ UI Etkileşim Simülasyonu (Statik Yedek: {act} -> '{sel}'): "
             f"{self.inspect_preview_dom()}"
         )
 
@@ -876,16 +1032,53 @@ class ToolRegistry:
         ports_str = ", ".join(serial_ports) if serial_ports else "Bağlı USB/Seri cihaz algılanmadı"
         return "🛠️ [Sistem Derleyicileri]:\n" + "\n".join(found) + f"\n\n🔌 [Donanım / Seri Portlar]: {ports_str}"
 
+    def _emit_terminal_preview(self, text):
+        if self.terminal_callback:
+            try:
+                single_line_preview = " ".join(l.strip() for l in str(text).splitlines() if l.strip())
+                if len(single_line_preview) > 110:
+                    single_line_preview = single_line_preview[:107] + "..."
+                self.terminal_callback(f"# [AI]: {single_line_preview}\n")
+            except Exception:
+                pass
+
+    def _run_argv(self, argv, timeout=45):
+        preview = " ".join(shlex.quote(str(a)) for a in argv)
+        self._emit_terminal_preview(preview)
+        try:
+            res = subprocess.run(
+                [str(a) for a in argv],
+                shell=False,
+                capture_output=True,
+                text=True,
+                cwd=self.workspace_dir,
+                timeout=timeout,
+            )
+            out = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+            out = out.strip() or "(Komut tamamlandı, çıktı yok)"
+            return f"Çıkış Kodu ({res.returncode}):\n{out[:3000]}"
+        except FileNotFoundError:
+            return f"Hata: '{argv[0]}' komutu sistemde bulunamadı."
+        except subprocess.TimeoutExpired:
+            return "Hata: Komut zaman aşımına uğradı."
+        except Exception as e:
+            return f"Komut hatası: {str(e)}"
+
     def git_operation(self, action="status", message="AI Builder checkpoint"):
-        act = action.lower().strip()
+        act = (action or "status").lower().strip()
+        clean_msg = str(message or "AI Builder checkpoint").strip() or "AI Builder checkpoint"
         if act == "init":
-            return self.execute_command("git init && git add -A && git commit -m 'Initial commit'")
+            r1 = self._run_argv(["git", "init"])
+            if "Hata:" in r1:
+                return r1
+            self._run_argv(["git", "add", "-A"])
+            return self._run_argv(["git", "commit", "-m", "Initial commit"])
         elif act == "commit":
-            safe_msg = message.replace('"', "'")
-            return self.execute_command(f'git add -A && git commit -m "{safe_msg}"')
+            self._run_argv(["git", "add", "-A"])
+            return self._run_argv(["git", "commit", "-m", clean_msg])
         elif act == "diff":
-            return self.execute_command("git diff --stat")
-        return self.execute_command("git status -s")
+            return self._run_argv(["git", "diff", "--stat"])
+        return self._run_argv(["git", "status", "-s"])
 
     def execute_command(self, command):
         clean_cmd = re.sub(r'cd\s+["\']?active-project["\']?\s*(&&|;)\s*', '', str(command), flags=re.I)
@@ -895,14 +1088,18 @@ class ToolRegistry:
             if re.search(pattern, clean_cmd):
                 return f"Hata (Güvenlik Kalkanı): Bu komut ('{clean_cmd}') sistem riski nedeniyle engellendi."
 
-        if self.terminal_callback:
-            try:
-                single_line_preview = " ".join(l.strip() for l in clean_cmd.splitlines() if l.strip())
-                if len(single_line_preview) > 110:
-                    single_line_preview = single_line_preview[:107] + "..."
-                self.terminal_callback(f"# [AI]: {single_line_preview}\n")
-            except Exception:
-                pass
+        if not settings.get("agent_auto_execute", True):
+            if self.command_confirm_callback:
+                approved = bool(self.command_confirm_callback("execute_command", clean_cmd))
+                if not approved:
+                    return f"Hata (Kullanıcı Reddi): '{clean_cmd}' komutunun çalıştırılması kullanıcı tarafından reddedildi."
+            else:
+                return (
+                    f"Hata (İzin Gerekli): Otomatik komut çalıştırma kapalı (`agent_auto_execute=False`). "
+                    f"Kullanıcıdan bu komutu onaylamasını veya terminalde çalıştırmasını isteyin: `{clean_cmd}`"
+                )
+
+        self._emit_terminal_preview(clean_cmd)
 
         is_bg = clean_cmd.rstrip().endswith("&")
         exec_cmd = f"nohup {clean_cmd} >/dev/null 2>&1 &" if is_bg else clean_cmd
@@ -927,13 +1124,35 @@ class ToolRegistry:
             return f"Komut hatası: {str(e)}"
 
     def install_package(self, package_name, manager="pip"):
-        mgr = (manager or "pip").lower()
-        if mgr == "pip": cmd = f"pip install {package_name}"
-        elif mgr == "npm": cmd = f"npm install {package_name}"
-        elif mgr == "cargo": cmd = f"cargo add {package_name}"
-        elif mgr == "arduino": cmd = f"arduino-cli lib install \"{package_name}\""
-        else: cmd = f"pip install {package_name}"
-        return self.execute_command(cmd)
+        pkg = str(package_name or "").strip()
+        if not pkg or SHELL_META_RE.search(pkg):
+            return f"Hata (Güvenlik Kalkanı): Geçersiz paket adı: '{package_name}'"
+
+        mgr = (manager or "pip").lower().strip()
+        if mgr == "pip":
+            argv = ["pip", "install", pkg]
+        elif mgr == "npm":
+            argv = ["npm", "install", pkg]
+        elif mgr == "cargo":
+            argv = ["cargo", "add", pkg]
+        elif mgr == "arduino":
+            argv = ["arduino-cli", "lib", "install", pkg]
+        else:
+            argv = ["pip", "install", pkg]
+
+        if not settings.get("agent_allow_pip", True):
+            cmd_preview = " ".join(argv)
+            if self.command_confirm_callback:
+                approved = bool(self.command_confirm_callback("install_package", cmd_preview))
+                if not approved:
+                    return f"Hata (Kullanıcı Reddi): '{pkg}' paket kurulumu kullanıcı tarafından reddedildi."
+            else:
+                return (
+                    f"Hata (İzin Gerekli): Otomatik paket kurulumu ayarlardan kapalı (`agent_allow_pip=False`). "
+                    f"Kullanıcıdan paketi manuel kurmasını isteyin: `{cmd_preview}`"
+                )
+
+        return self._run_argv(argv, timeout=120)
 
     def run_syntax_check(self, file_path):
         full_path = self._resolve_path(file_path)

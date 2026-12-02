@@ -1,0 +1,509 @@
+import os
+import shutil
+import subprocess
+import threading
+import time
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QStackedWidget, QPlainTextEdit
+)
+from PyQt6.QtGui import QGuiApplication, QPixmap
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
+
+from core.i18n import i18n
+from core.native_preview import (
+    build_gui_launch_env,
+    build_native_project,
+    choose_display_backend,
+    find_free_x_display,
+    terminate_process_group,
+    wait_for_x_display,
+)
+from ui.icons import get_svg_icon
+
+
+class _NativeBuildWorker(QThread):
+    build_finished = pyqtSignal(int, bool, list, str)
+
+    def __init__(self, run_id, project_dir, spec):
+        super().__init__()
+        self.run_id = run_id
+        self.project_dir = project_dir
+        self.spec = spec
+
+    def run(self):
+        try:
+            ok, argv, out = build_native_project(self.project_dir, self.spec)
+            self.build_finished.emit(self.run_id, ok, argv, out)
+        except Exception as e:
+            self.build_finished.emit(self.run_id, False, [], str(e))
+
+
+class _XvfbMjpegWorker(QThread):
+    frame_ready = pyqtSignal(bytes)
+
+    def __init__(self, display_str, width, height):
+        super().__init__()
+        self.display_str = display_str
+        self.width = max(320, int(width))
+        self.height = max(240, int(height))
+        self._stop = threading.Event()
+        self._proc = None
+
+    def stop(self):
+        self._stop.set()
+        terminate_process_group(self._proc)
+        self._proc = None
+
+    def run(self):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return
+        cmd = [
+            ffmpeg,
+            "-loglevel", "error",
+            "-f", "x11grab",
+            "-framerate", "15",
+            "-video_size", f"{self.width}x{self.height}",
+            "-i", f"{self.display_str}.0",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "6",
+            "-",
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            buf = bytearray()
+            while not self._stop.is_set() and self._proc and self._proc.poll() is None:
+                chunk = self._proc.stdout.read(16384)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    soi = buf.find(b"\xff\xd8")
+                    if soi == -1:
+                        if len(buf) > 262144:
+                            buf.clear()
+                        break
+                    eoi = buf.find(b"\xff\xd9", soi + 2)
+                    if eoi == -1:
+                        if soi > 0:
+                            del buf[:soi]
+                        break
+                    frame = bytes(buf[soi:eoi + 2])
+                    del buf[:eoi + 2]
+                    self.frame_ready.emit(frame)
+        except Exception:
+            pass
+        finally:
+            terminate_process_group(self._proc)
+            self._proc = None
+
+
+class NativePreviewWidget(QWidget):
+    runtime_log_signal = pyqtSignal(str, str, int)  # level, message, line
+    app_crashed_signal = pyqtSignal(str)
+    _append_log_signal = pyqtSignal(str)
+    _show_crash_signal = pyqtSignal(int, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumWidth(0)
+        self.current_project_dir = ""
+        self.current_spec = None
+        self.active_display = ""
+        self.active_backend = ""
+        self._run_counter = 0
+
+        self._display_proc = None
+        self._app_proc = None
+        self._build_worker = None
+        self._stream_worker = None
+        self._log_thread = None
+        self._stop_log_ev = threading.Event()
+        self._last_frame_pixmap = None
+
+        self._append_log_signal.connect(self._on_append_runtime_log)
+        self._show_crash_signal.connect(self._on_show_crash_panel)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        # Üst Native Durum Çubuğu
+        self.status_bar = QWidget()
+        self.status_bar.setFixedHeight(28)
+        self.status_bar.setStyleSheet("background: #141418; border-bottom: 1px solid #27272a;")
+        sb_layout = QHBoxLayout(self.status_bar)
+        sb_layout.setContentsMargins(8, 0, 8, 0)
+        sb_layout.setSpacing(6)
+
+        self.lbl_status = QLabel(i18n.t("native_preview_idle"))
+        self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
+        sb_layout.addWidget(self.lbl_status, 1)
+
+        self.btn_restart = QPushButton(f" {i18n.t('native_preview_restart')}")
+        self.btn_restart.setIcon(get_svg_icon("refresh", color="#38bdf8", size=11))
+        self.btn_restart.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restart.setFixedHeight(20)
+        self.btn_restart.setStyleSheet(
+            "QPushButton { background: #1e293b; color: #38bdf8; border: 1px solid #0284c7; border-radius: 4px; padding: 0 7px; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { background: #0284c7; color: #fff; }"
+        )
+        self.btn_restart.clicked.connect(self.restart_preview)
+        sb_layout.addWidget(self.btn_restart)
+
+        self.btn_stop = QPushButton(f" {i18n.t('btn_stop')}")
+        self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stop.setFixedHeight(20)
+        self.btn_stop.setStyleSheet(
+            "QPushButton { background: rgba(239, 68, 68, 0.16); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.45); border-radius: 4px; padding: 0 7px; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { background: #dc2626; color: #fff; }"
+        )
+        self.btn_stop.clicked.connect(self.stop_preview)
+        sb_layout.addWidget(self.btn_stop)
+        layout.addWidget(self.status_bar)
+
+        # Ana Yüzey Yığını (0: Xephyr Gömülü Canvas, 1: Wayland Xvfb Akışı, 2: Bilgi/Derleme Çıktısı)
+        self.surface_stack = QStackedWidget()
+
+        self.canvas_host = QWidget()
+        self.canvas_host.setStyleSheet("background-color: #09090b;")
+        plat = (QGuiApplication.platformName() or "").lower()
+        if plat == "xcb":
+            self.canvas_host.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.surface_stack.addWidget(self.canvas_host)
+
+        self.stream_label = QLabel()
+        self.stream_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stream_label.setStyleSheet("background-color: #09090b; color: #94a3b8; font-size: 12px;")
+        self.surface_stack.addWidget(self.stream_label)
+
+        self.info_panel = QWidget()
+        self.info_panel.setStyleSheet("background-color: #0c0c0e;")
+        ip_layout = QVBoxLayout(self.info_panel)
+        ip_layout.setContentsMargins(16, 16, 16, 16)
+        ip_layout.setSpacing(10)
+
+        self.lbl_info_headline = QLabel("")
+        self.lbl_info_headline.setWordWrap(True)
+        self.lbl_info_headline.setStyleSheet("color: #38bdf8; font-size: 13px; font-weight: bold; border: none; background: transparent;")
+        ip_layout.addWidget(self.lbl_info_headline)
+
+        self.txt_build_log = QPlainTextEdit()
+        self.txt_build_log.setReadOnly(True)
+        self.txt_build_log.setStyleSheet(
+            "QPlainTextEdit { background: #141418; color: #cbd5e1; border: 1px solid #27272a; border-radius: 6px; padding: 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; }"
+        )
+        ip_layout.addWidget(self.txt_build_log, 1)
+        self.surface_stack.addWidget(self.info_panel)
+
+        self.surface_stack.setCurrentWidget(self.info_panel)
+        layout.addWidget(self.surface_stack, 1)
+
+        i18n.language_changed.connect(self.retranslate_ui)
+
+    def retranslate_ui(self):
+        self.btn_restart.setText(f" {i18n.t('native_preview_restart')}")
+        self.btn_stop.setText(f" {i18n.t('btn_stop')}")
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        bg_bar = "#f1f5f9" if is_light else "#141418"
+        border = "#cbd5e1" if is_light else "#27272a"
+        txt = "#0f172a" if is_light else "#cbd5e1"
+        self.status_bar.setStyleSheet(f"background: {bg_bar}; border-bottom: 1px solid {border};")
+        self.info_panel.setStyleSheet(f"background-color: {'#f8fafc' if is_light else '#0c0c0e'};")
+        self.txt_build_log.setStyleSheet(
+            f"QPlainTextEdit {{ background: {'#ffffff' if is_light else '#141418'}; color: {txt}; "
+            f"border: 1px solid {border}; border-radius: 6px; padding: 8px; font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; }}"
+        )
+
+    def launch_project(self, project_dir, spec):
+        self.stop_preview()
+        self.current_project_dir = os.path.abspath(project_dir)
+        self.current_spec = dict(spec)
+        self._run_counter += 1
+        run_id = self._run_counter
+
+        label = spec.get("label", "Native GUI")
+        entry = spec.get("entry", "")
+        self.txt_build_log.clear()
+
+        if spec.get("needs_build"):
+            self.lbl_status.setText(i18n.t("native_preview_building").replace("{lang}", label))
+            self.lbl_status.setStyleSheet("color: #facc15; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
+            self.lbl_info_headline.setText(f"⚙️ {i18n.t('native_preview_building').replace('{lang}', label)} ({entry})")
+            self.surface_stack.setCurrentWidget(self.info_panel)
+        else:
+            self.lbl_status.setText(f"⏳ {label} ({entry})...")
+            self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
+
+        self._build_worker = _NativeBuildWorker(run_id, self.current_project_dir, self.current_spec)
+        self._build_worker.build_finished.connect(self._on_build_finished)
+        self._build_worker.start()
+
+    def restart_preview(self):
+        if self.current_project_dir and self.current_spec:
+            self.launch_project(self.current_project_dir, self.current_spec)
+
+    def _on_build_finished(self, run_id, ok, argv, build_out):
+        if run_id != self._run_counter:
+            return
+
+        if build_out:
+            self.txt_build_log.appendPlainText(build_out)
+
+        if not ok or not argv:
+            self.lbl_status.setText(i18n.t("native_preview_build_failed"))
+            self.lbl_status.setStyleSheet("color: #ef4444; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+            self.lbl_info_headline.setText(f"❌ {i18n.t('native_preview_build_failed')}")
+            self.surface_stack.setCurrentWidget(self.info_panel)
+            err_msg = build_out or "Native build failed"
+            self.runtime_log_signal.emit("error", f"[NATIVE_BUILD_ERROR] {err_msg[:400]}", 1)
+            self.app_crashed_signal.emit(err_msg)
+            return
+
+        QTimer.singleShot(40, lambda: self._start_runtime(run_id, argv))
+
+    def _start_runtime(self, run_id, argv):
+        if run_id != self._run_counter:
+            return
+
+        plat = (QGuiApplication.platformName() or "").lower()
+        backend = choose_display_backend(plat)
+        self.active_backend = backend
+
+        w = max(520, self.surface_stack.width() or 800)
+        h = max(380, self.surface_stack.height() or 600)
+        label = (self.current_spec or {}).get("label", "Native GUI")
+
+        display_str = None
+        if backend == "embedded_xephyr":
+            display_str = find_free_x_display()
+            self.surface_stack.setCurrentWidget(self.canvas_host)
+            win_id = str(int(self.canvas_host.winId()))
+            xephyr_bin = shutil.which("Xephyr")
+            self._display_proc = subprocess.Popen(
+                [
+                    xephyr_bin,
+                    display_str,
+                    "-parent", win_id,
+                    "-screen", f"{w}x{h}",
+                    "-resizeable",
+                    "-no-host-grab",
+                    "-ac",
+                    "-br",
+                    "-nolisten", "tcp",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            if not wait_for_x_display(display_str, timeout=3.5):
+                # Gömme başarısız olursa güvenli olarak doğrudan başlatma yedeğine düş
+                terminate_process_group(self._display_proc)
+                self._display_proc = None
+                display_str = None
+                backend = "direct"
+                self.active_backend = backend
+            else:
+                self.active_display = display_str
+                self.lbl_status.setText(f"● {label} · Xephyr ({display_str})")
+                self.lbl_status.setStyleSheet("color: #4ade80; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+
+        elif backend == "xvfb_stream":
+            display_str = find_free_x_display()
+            xvfb_bin = shutil.which("Xvfb")
+            self._display_proc = subprocess.Popen(
+                [xvfb_bin, display_str, "-screen", "0", f"{w}x{h}x24", "-ac", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            if wait_for_x_display(display_str, timeout=3.5):
+                self.active_display = display_str
+                self.surface_stack.setCurrentWidget(self.stream_label)
+                self.lbl_status.setText(f"● {label} · Xvfb Stream ({display_str})")
+                self.lbl_status.setStyleSheet("color: #4ade80; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+                self._stream_worker = _XvfbMjpegWorker(display_str, w, h)
+                self._stream_worker.frame_ready.connect(self._on_stream_frame)
+                self._stream_worker.start()
+            else:
+                terminate_process_group(self._display_proc)
+                self._display_proc = None
+                display_str = None
+                backend = "direct"
+                self.active_backend = backend
+
+        elif backend == "standalone_xephyr":
+            display_str = find_free_x_display()
+            xephyr_bin = shutil.which("Xephyr")
+            self._display_proc = subprocess.Popen(
+                [
+                    xephyr_bin,
+                    display_str,
+                    "-screen", f"{min(1100, w)}x{min(760, h)}",
+                    "-resizeable",
+                    "-ac",
+                    "-br",
+                    "-nolisten", "tcp",
+                    "-title", f"Linux AI Builder — {label} Preview",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            if wait_for_x_display(display_str, timeout=3.5):
+                self.active_display = display_str
+                self.surface_stack.setCurrentWidget(self.info_panel)
+                self.lbl_info_headline.setText(i18n.t("native_preview_wayland_xephyr").replace("{lang}", label).replace("{disp}", display_str))
+                self.lbl_status.setText(f"● {label} · Wayland Xephyr ({display_str})")
+                self.lbl_status.setStyleSheet("color: #4ade80; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+            else:
+                terminate_process_group(self._display_proc)
+                self._display_proc = None
+                display_str = None
+                backend = "direct"
+                self.active_backend = backend
+
+        if backend == "direct":
+            self.active_display = ""
+            self.surface_stack.setCurrentWidget(self.info_panel)
+            self.lbl_info_headline.setText(i18n.t("native_preview_direct_info").replace("{lang}", label))
+            self.lbl_status.setText(f"● {label} · Native Window")
+            self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+
+        env = build_gui_launch_env(display_str=display_str, project_dir=self.current_project_dir)
+        try:
+            self._app_proc = subprocess.Popen(
+                argv,
+                cwd=self.current_project_dir,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        except Exception as e:
+            self.lbl_status.setText(f"❌ {str(e)}")
+            self.runtime_log_signal.emit("error", f"[NATIVE_LAUNCH_ERROR] {str(e)}", 1)
+            return
+
+        self._stop_log_ev.clear()
+        proc_ref = self._app_proc
+        cur_run_id = run_id
+
+        def _read_logs():
+            all_lines = []
+            err_lines = []
+            try:
+                if proc_ref.stdout:
+                    for raw_line in proc_ref.stdout:
+                        if self._stop_log_ev.is_set():
+                            break
+                        line = raw_line.rstrip("\r\n")
+                        if not line:
+                            continue
+                        all_lines.append(line)
+                        self._append_log_signal.emit(line)
+                        is_err = any(
+                            k in line for k in (
+                                "Traceback", "Error:", "Exception:", "Segmentation fault",
+                                "panic", "fatal", "ModuleNotFoundError", "ImportError", "SyntaxError"
+                            )
+                        )
+                        lvl = "error" if is_err else "info"
+                        if is_err:
+                            err_lines.append(line)
+                        self.runtime_log_signal.emit(lvl, f"[NATIVE] {line}", 1)
+                rc = proc_ref.wait()
+                if not self._stop_log_ev.is_set() and rc not in (0, -15, -9, 143):
+                    tail = "\n".join(all_lines[-20:]) if all_lines else f"Process exited with code {rc}"
+                    summary = "\n".join(err_lines[-6:]) if err_lines else tail
+                    self._show_crash_signal.emit(cur_run_id, tail)
+                    self.app_crashed_signal.emit(summary)
+            except Exception:
+                pass
+
+        self._log_thread = threading.Thread(target=_read_logs, daemon=True)
+        self._log_thread.start()
+
+    def _on_append_runtime_log(self, line):
+        self.txt_build_log.appendPlainText(line)
+
+    def _on_show_crash_panel(self, run_id, detail_text):
+        if run_id != self._run_counter:
+            return
+        self.lbl_status.setText("❌ Uygulama hata ile kapandı")
+        self.lbl_status.setStyleSheet("color: #ef4444; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
+        self.lbl_info_headline.setText("❌ Native Uygulama Başlatılamadı / Hata ile Kapandı:")
+        if detail_text and not self.txt_build_log.toPlainText().strip():
+            self.txt_build_log.setPlainText(detail_text)
+        self.surface_stack.setCurrentWidget(self.info_panel)
+
+    def _on_stream_frame(self, jpeg_bytes):
+        pix = QPixmap()
+        if pix.loadFromData(jpeg_bytes, "JPG"):
+            self._last_frame_pixmap = pix
+            scaled = pix.scaled(
+                self.stream_label.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.stream_label.setPixmap(scaled)
+
+    def capture_snapshot(self, save_path):
+        """Native GUI önizlemesinin ekran görüntüsünü PNG olarak kaydeder (AI Vision için)."""
+        if self._last_frame_pixmap and not self._last_frame_pixmap.isNull():
+            return self._last_frame_pixmap.save(save_path, "PNG")
+
+        if self.active_display and shutil.which("ffmpeg"):
+            try:
+                res = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-f", "x11grab", "-i", f"{self.active_display}.0",
+                        "-frames:v", "1", save_path,
+                    ],
+                    capture_output=True,
+                    timeout=4,
+                )
+                if res.returncode == 0 and os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+                    return True
+            except Exception:
+                pass
+
+        pix = self.surface_stack.grab()
+        if not pix.isNull():
+            return pix.save(save_path, "PNG")
+        return False
+
+    def stop_preview(self):
+        self._run_counter += 1
+        self._stop_log_ev.set()
+
+        if self._stream_worker:
+            try:
+                self._stream_worker.stop()
+                self._stream_worker.wait(800)
+            except Exception:
+                pass
+            self._stream_worker = None
+
+        terminate_process_group(self._app_proc)
+        self._app_proc = None
+
+        terminate_process_group(self._display_proc)
+        self._display_proc = None
+
+        self.active_display = ""
+        self._last_frame_pixmap = None
+        self.lbl_status.setText(i18n.t("native_preview_idle"))
+        self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")

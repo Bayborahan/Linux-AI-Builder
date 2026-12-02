@@ -28,10 +28,12 @@ class AutonomousAgentWorker(QThread):
     live_edit_started_signal = pyqtSignal(str, str)
     live_edit_stream_signal = pyqtSignal(str, str, object)
     file_modified_signal = pyqtSignal(str)
+    command_confirm_requested = pyqtSignal(str, str, str)
+    preview_js_requested = pyqtSignal(str, str)
     error_occurred = pyqtSignal(str)
     agent_finished = pyqtSignal()
 
-    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None, active_editor_file=""):
+    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None, active_editor_file="", enable_ui_bridges=True):
         super().__init__()
         self.prompt = prompt
         self.workspace_dir = os.path.abspath(workspace_dir)
@@ -39,10 +41,17 @@ class AutonomousAgentWorker(QThread):
         self.attachments = attachments or []
         self.history_messages = history_messages or []
         self.active_editor_file = os.path.abspath(active_editor_file) if active_editor_file else ""
+        self._pending_lock = threading.Lock()
+        self._confirm_events = {}
+        self._confirm_results = {}
+        self._preview_events = {}
+        self._preview_results = {}
         self.registry = ToolRegistry(
             workspace_dir=self.workspace_dir,
             terminal_callback=terminal_callback,
-            workspace_changed_callback=self._on_workspace_dir_changed
+            workspace_changed_callback=self._on_workspace_dir_changed,
+            command_confirm_callback=self._request_command_confirmation if enable_ui_bridges else None,
+            preview_js_callback=self._request_preview_js if enable_ui_bridges else None,
         )
         self.is_aborted = False
 
@@ -52,16 +61,74 @@ class AutonomousAgentWorker(QThread):
         # Arayüz iş parçacığının yeni klasöre geçişi tamamlaması için kısa senkronizasyon beklemesi
         time.sleep(0.12)
 
+    def _request_command_confirmation(self, kind, detail):
+        if self.is_aborted:
+            return False
+        req_id = f"cmd_{int(time.time() * 1000)}_{threading.get_ident()}"
+        ev = threading.Event()
+        with self._pending_lock:
+            self._confirm_events[req_id] = ev
+            self._confirm_results[req_id] = False
+        self.command_confirm_requested.emit(req_id, str(kind), str(detail))
+        ev.wait(timeout=120.0)
+        with self._pending_lock:
+            approved = self._confirm_results.pop(req_id, False)
+            self._confirm_events.pop(req_id, None)
+        return bool(approved) and not self.is_aborted
+
+    def resolve_command_confirmation(self, req_id, approved):
+        with self._pending_lock:
+            self._confirm_results[req_id] = bool(approved)
+            ev = self._confirm_events.get(req_id)
+        if ev:
+            ev.set()
+
+    def _request_preview_js(self, js_code):
+        if self.is_aborted:
+            return None
+        req_id = f"js_{int(time.time() * 1000)}_{threading.get_ident()}"
+        ev = threading.Event()
+        with self._pending_lock:
+            self._preview_events[req_id] = ev
+            self._preview_results[req_id] = None
+        self.preview_js_requested.emit(req_id, str(js_code))
+        ev.wait(timeout=4.0)
+        with self._pending_lock:
+            res = self._preview_results.pop(req_id, None)
+            self._preview_events.pop(req_id, None)
+        return res
+
+    def resolve_preview_js(self, req_id, result):
+        with self._pending_lock:
+            self._preview_results[req_id] = result
+            ev = self._preview_events.get(req_id)
+        if ev:
+            ev.set()
+
     def abort(self):
         self.is_aborted = True
+        with self._pending_lock:
+            for ev in self._confirm_events.values():
+                ev.set()
+            for ev in self._preview_events.values():
+                ev.set()
 
-    def _collect_workspace_context(self):
+    def _collect_workspace_context(self, max_total_chars=None, max_file_chars=60000):
         if not self.workspace_dir or not os.path.exists(self.workspace_dir):
             return "", [], 0
+
+        if max_total_chars is None:
+            ctx_limit = int(settings.get("context_limit", 262144) or 262144)
+            configured = settings.get("max_context_chars")
+            if configured:
+                max_total_chars = int(configured)
+            else:
+                max_total_chars = max(32000, min(280000, int(ctx_limit * 3.8 * 0.55)))
 
         file_tree = []
         code_snippets = []
         loaded_names = []
+        omitted_names = []
         total_chars = 0
         active_file_snippet = ""
 
@@ -72,38 +139,92 @@ class AutonomousAgentWorker(QThread):
         ignored_extensions = {
             ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp",
             ".mp3", ".wav", ".ogg", ".mp4", ".zip", ".tar", ".gz",
-            ".exe", ".bin", ".so", ".dll", ".pyc", ".pyo", ".ttf", ".woff", ".woff2"
+            ".exe", ".bin", ".so", ".dll", ".pyc", ".pyo", ".ttf", ".woff", ".woff2",
+            ".pdf", ".db", ".sqlite", ".sqlite3", ".lock", ".map"
+        }
+        ignored_filenames = {
+            "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+            "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock"
         }
 
+        candidates = []
         for root, dirs, files in os.walk(self.workspace_dir):
             dirs[:] = [d for d in dirs if d not in ignored_dirs]
             for f in sorted(files):
                 full_path = os.path.join(root, f)
                 rel_path = os.path.relpath(full_path, self.workspace_dir)
-                size_bytes = os.path.getsize(full_path)
+                try:
+                    size_bytes = os.path.getsize(full_path)
+                except OSError:
+                    continue
                 file_tree.append(f"- {rel_path} ({size_bytes} bytes)")
 
-                _, ext = os.path.splitext(f)
-                if ext.lower() not in ignored_extensions and size_bytes > 0:
-                    try:
-                        with open(full_path, "r", encoding="utf-8", errors="replace") as content_file:
-                            raw_content = content_file.read()
-                            total_chars += len(raw_content)
-                            loaded_names.append(rel_path)
-                            numbered = "\n".join([f"{i+1} | {line}" for i, line in enumerate(raw_content.splitlines())])
-                            snippet = f"--- FILE: {rel_path} ({size_bytes} bytes) ---\n```{ext.lstrip('.')}\n{numbered}\n```"
+                f_lower = f.lower()
+                _, ext = os.path.splitext(f_lower)
+                is_minified = f_lower.endswith((".min.js", ".min.css"))
+                if (
+                    ext in ignored_extensions
+                    or f_lower in ignored_filenames
+                    or is_minified
+                    or size_bytes == 0
+                ):
+                    continue
 
-                            if self.active_editor_file and os.path.abspath(full_path) == self.active_editor_file:
-                                active_file_snippet = f"\n[🔥 USER'S CURRENTLY ACTIVE FILE IN EDITOR: {rel_path}]\n{snippet}\n"
-                            else:
-                                code_snippets.append(snippet)
-                    except Exception:
-                        pass
+                is_active = bool(self.active_editor_file and os.path.abspath(full_path) == self.active_editor_file)
+                priority = 0 if is_active else (
+                    1 if f_lower in ("plan.md", "index.html", "main.py", "app.tsx", "app.jsx", "app.js", "package.json", "requirements.txt")
+                    else 2
+                )
+                candidates.append((priority, size_bytes, full_path, rel_path, ext, is_active))
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[3]))
+
+        for _prio, size_bytes, full_path, rel_path, ext, is_active in candidates:
+            if total_chars >= max_total_chars and not is_active:
+                omitted_names.append(f"{rel_path} ({size_bytes} bytes)")
+                continue
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="replace") as content_file:
+                    raw_content = content_file.read(max_file_chars + 1)
+                truncated = len(raw_content) > max_file_chars
+                if truncated:
+                    raw_content = raw_content[:max_file_chars]
+
+                remaining_budget = max_total_chars - total_chars
+                if not is_active and len(raw_content) > remaining_budget:
+                    if remaining_budget < 2000:
+                        omitted_names.append(f"{rel_path} ({size_bytes} bytes)")
+                        continue
+                    raw_content = raw_content[:remaining_budget]
+                    truncated = True
+
+                total_chars += len(raw_content)
+                loaded_names.append(rel_path)
+                numbered = "\n".join([f"{i+1} | {line}" for i, line in enumerate(raw_content.splitlines())])
+                trunc_note = "\n... [TRUNCATED due to context budget — use `read_file` or `search_code` to inspect more]" if truncated else ""
+                snippet = f"--- FILE: {rel_path} ({size_bytes} bytes) ---\n```{ext.lstrip('.')}\n{numbered}{trunc_note}\n```"
+
+                if is_active:
+                    active_file_snippet = f"\n[🔥 USER'S CURRENTLY ACTIVE FILE IN EDITOR: {rel_path}]\n{snippet}\n"
+                else:
+                    code_snippets.append(snippet)
+            except Exception:
+                pass
 
         proj_name = os.path.basename(self.workspace_dir)
         tree_text = "\n".join(file_tree) if file_tree else "(Directory is empty)"
         all_snippets = (active_file_snippet + "\n" + "\n\n".join(code_snippets)).strip()
-        has_plan = any(n.lower() == "plan.md" for n in loaded_names)
+        omitted_note = ""
+        if omitted_names:
+            sample_omitted = ", ".join(omitted_names[:15])
+            extra_cnt = f" (+{len(omitted_names) - 15} more)" if len(omitted_names) > 15 else ""
+            omitted_note = (
+                f"\n[CONTEXT BUDGET NOTE]: {len(omitted_names)} additional file(s) were omitted from inline snippets "
+                f"to keep prompt prefill fast: {sample_omitted}{extra_cnt}. Call `read_file(file_path=...)` when needed.\n"
+            )
+        has_plan = any(n.lower() == "plan.md" for n in loaded_names) or any(
+            line.startswith("- plan.md ") for line in file_tree
+        )
         proj_lower = proj_name.lower()
         needs_init_folder = any(proj_lower.startswith(p) for p in ("workspace-pending", "merhaba-", "selam-", "bana-", "new-project"))
 
@@ -137,11 +258,11 @@ class AutonomousAgentWorker(QThread):
 
 [COMPLETE SOURCE CODE CONTENTS (WITH LINE NUMBERS)]:
 {all_snippets}
-{init_folder_directive}
+{omitted_note}{init_folder_directive}
 {plan_directive}
 
 [ARCHITECTURAL EXECUTION DIRECTIVE]:
-All project files are already loaded above. Do NOT waste turns saying you will read a file that is already shown above.
+All loaded project files are already shown above. Do NOT waste turns re-reading files already displayed above.
 - Call `create_file` to create new files. Always output `"file_path"` FIRST, then `"content"`.
 - Call `edit_file` to surgically update existing files. Always output `"file_path"` FIRST, then `"search_string"`, then `"replace_string"`.
 - Proactively call `download_google_font`, `search_and_download_image`, `search_and_download_sound`, and `add_cdn_library` whenever external fonts, images, sounds, or libraries are needed!

@@ -7,6 +7,183 @@ import shutil
 
 class ProjectDiagnosticsEngine:
     @staticmethod
+    def _check_balanced_brackets(content, filename, ext):
+        """String, template literal, yorum ve JS regex bloklarını atlayarak parantez dengesini denetler."""
+        issues = []
+        stack = []
+        pairs = {')': '(', '}': '{', ']': '['}
+        line_no = 1
+        i = 0
+        n = len(content)
+        is_js_like = ext in ("js", "mjs", "ts", "jsx", "tsx")
+        is_rust = (ext == "rs")
+        prev_sig = ""  # Son anlamlı boşluk dışı karakter (JS regex ayrımı için)
+        template_expr_depths = []
+
+        while i < n:
+            ch = content[i]
+            nxt = content[i + 1] if i + 1 < n else ""
+
+            if ch == "\n":
+                line_no += 1
+                i += 1
+                continue
+
+            # Tek satırlık yorum: // ...
+            if ch == "/" and nxt == "/":
+                i += 2
+                while i < n and content[i] != "\n":
+                    i += 1
+                continue
+
+            # Çok satırlık yorum: /* ... */
+            if ch == "/" and nxt == "*":
+                i += 2
+                while i < n:
+                    if content[i] == "\n":
+                        line_no += 1
+                    elif content[i] == "*" and i + 1 < n and content[i + 1] == "/":
+                        i += 2
+                        break
+                    i += 1
+                continue
+
+            # Çift tırnak veya tek tırnak string (Rust lifetime 'a hariç)
+            if ch == '"' or (ch == "'" and not (is_rust and nxt.isalpha() and (i + 2 >= n or content[i + 2] != "'"))):
+                quote = ch
+                i += 1
+                while i < n:
+                    c2 = content[i]
+                    if c2 == "\\":
+                        if i + 1 < n and content[i + 1] == "\n":
+                            line_no += 1
+                        i += 2
+                        continue
+                    if c2 == "\n":
+                        line_no += 1
+                        if quote in ('"', "'"):
+                            i += 1
+                            break
+                    if c2 == quote:
+                        i += 1
+                        break
+                    i += 1
+                prev_sig = quote
+                continue
+
+            # Backtick (JS/TS template literal veya Go raw string)
+            if ch == "`":
+                i += 1
+                while i < n:
+                    c2 = content[i]
+                    if c2 == "\\" and is_js_like:
+                        if i + 1 < n and content[i + 1] == "\n":
+                            line_no += 1
+                        i += 2
+                        continue
+                    if c2 == "\n":
+                        line_no += 1
+                        i += 1
+                        continue
+                    if is_js_like and c2 == "$" and i + 1 < n and content[i + 1] == "{":
+                        stack.append(("{", line_no))
+                        template_expr_depths.append(len(stack))
+                        i += 2
+                        prev_sig = "{"
+                        break
+                    if c2 == "`":
+                        i += 1
+                        prev_sig = "`"
+                        break
+                    i += 1
+                continue
+
+            # JS/TS regex literal sezgisel atlama: /pattern/flags
+            if is_js_like and ch == "/" and nxt not in ("/", "*") and prev_sig in ("", "(", "[", "{", ",", ";", ":", "=", "!", "?", "&", "|", "^", "~", "+", "-", "*", "%", "\n"):
+                j = i + 1
+                in_class = False
+                closed = False
+                while j < n and content[j] != "\n":
+                    cj = content[j]
+                    if cj == "\\":
+                        j += 2
+                        continue
+                    if cj == "[":
+                        in_class = True
+                    elif cj == "]":
+                        in_class = False
+                    elif cj == "/" and not in_class:
+                        closed = True
+                        j += 1
+                        while j < n and content[j].isalpha():
+                            j += 1
+                        break
+                    j += 1
+                if closed:
+                    i = j
+                    prev_sig = "/"
+                    continue
+
+            if ch in "({[":
+                stack.append((ch, line_no))
+                prev_sig = ch
+            elif ch in ")}]":
+                if not stack or stack[-1][0] != pairs[ch]:
+                    issues.append({
+                        "level": "error",
+                        "category": "syntax",
+                        "file": filename,
+                        "line": line_no,
+                        "message": f"Eşleşmeyen '{ch}' parantez kapatması."
+                    })
+                    return issues
+                cur_depth = len(stack)
+                stack.pop()
+                prev_sig = ch
+                # Eğer JS template literal ${...} ifadesinden çıkıyorsak template'in kalanını tüket
+                if ch == "}" and template_expr_depths and template_expr_depths[-1] == cur_depth:
+                    template_expr_depths.pop()
+                    i += 1
+                    while i < n:
+                        c2 = content[i]
+                        if c2 == "\\":
+                            if i + 1 < n and content[i + 1] == "\n":
+                                line_no += 1
+                            i += 2
+                            continue
+                        if c2 == "\n":
+                            line_no += 1
+                            i += 1
+                            continue
+                        if c2 == "$" and i + 1 < n and content[i + 1] == "{":
+                            stack.append(("{", line_no))
+                            template_expr_depths.append(len(stack))
+                            i += 2
+                            prev_sig = "{"
+                            break
+                        if c2 == "`":
+                            i += 1
+                            prev_sig = "`"
+                            break
+                        i += 1
+                    continue
+            elif not ch.isspace():
+                prev_sig = ch
+
+            i += 1
+
+        if stack:
+            last_unclosed = stack[-1]
+            issues.append({
+                "level": "error",
+                "category": "syntax",
+                "file": filename,
+                "line": last_unclosed[1],
+                "message": f"Kapatılmamış '{last_unclosed[0]}' parantezi tespit edildi."
+            })
+        return issues
+
+    @staticmethod
     def audit_file(full_path):
         if not os.path.exists(full_path) or not os.path.isfile(full_path):
             return []
@@ -108,38 +285,11 @@ class ProjectDiagnosticsEngine:
             except Exception:
                 pass
 
-        if ext in ("js", "ts", "jsx", "tsx", "c", "cpp", "ino", "rs", "go", "java"):
+        if ext in ("js", "ts", "jsx", "tsx", "c", "cpp", "ino", "rs", "go", "java") and not issues:
             try:
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
-                stack = []
-                pairs = {')': '(', '}': '{', ']': '['}
-                line_no = 1
-                for ch in content:
-                    if ch == '\n':
-                        line_no += 1
-                    elif ch in "({[":
-                        stack.append((ch, line_no))
-                    elif ch in ")}]":
-                        if not stack or stack[-1][0] != pairs[ch]:
-                            issues.append({
-                                "level": "error",
-                                "category": "syntax",
-                                "file": filename,
-                                "line": line_no,
-                                "message": f"Eşleşmeyen '{ch}' parantez kapatması."
-                            })
-                            break
-                        stack.pop()
-                if stack:
-                    last_unclosed = stack[-1]
-                    issues.append({
-                        "level": "error",
-                        "category": "syntax",
-                        "file": filename,
-                        "line": last_unclosed[1],
-                        "message": f"Kapatılmamış '{last_unclosed[0]}' parantezi tespit edildi."
-                    })
+                issues.extend(ProjectDiagnosticsEngine._check_balanced_brackets(content, filename, ext))
             except Exception:
                 pass
 

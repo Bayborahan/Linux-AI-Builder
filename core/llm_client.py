@@ -380,6 +380,58 @@ AGENT_TOOLS_SCHEMA = [
 ]
 
 
+class ThinkTagStreamParser:
+    """SSE parçalarına bölünen <think>...</think> etiketlerini güvenli biçimde ayrıştırır."""
+
+    OPEN_TAG = "<think>"
+    CLOSE_TAG = "</think>"
+
+    def __init__(self):
+        self.in_think = False
+        self._buf = ""
+
+    def feed(self, text):
+        if not text:
+            return []
+        self._buf += text
+        events = []
+
+        while self._buf:
+            tag = self.CLOSE_TAG if self.in_think else self.OPEN_TAG
+            kind = "thought" if self.in_think else "chunk"
+            idx = self._buf.find(tag)
+            if idx != -1:
+                if idx > 0:
+                    events.append((kind, self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag):]
+                self.in_think = not self.in_think
+                continue
+
+            # Parça sonunda yarım kalmış etiket öneki var mı kontrol et (örn: "<thi" veya "</thin")
+            keep = 0
+            max_check = min(len(self._buf), len(tag) - 1)
+            for k in range(max_check, 0, -1):
+                if tag.startswith(self._buf[-k:]):
+                    keep = k
+                    break
+
+            emit_len = len(self._buf) - keep
+            if emit_len > 0:
+                events.append((kind, self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+
+        return events
+
+    def flush(self):
+        if not self._buf:
+            return []
+        kind = "thought" if self.in_think else "chunk"
+        rem = self._buf
+        self._buf = ""
+        return [(kind, rem)]
+
+
 class LLMClient:
     @staticmethod
     def _encode_image_to_base64_url(img_path, max_dim=1024):
@@ -483,9 +535,10 @@ class LLMClient:
         if attachments and full_messages:
             LLMClient._inject_multimodal_attachments(full_messages, attachments)
 
+        api_key = settings.get_api_key() or "sk-local"
         headers = {
             "Content-Type": "application/json; charset=utf-8",
-            "Authorization": "Bearer sk-local"
+            "Authorization": f"Bearer {api_key}"
         }
 
         tool_mode = settings.get("tool_call_mode", "native")
@@ -515,9 +568,20 @@ class LLMClient:
                 "stream": True
             }
 
+        if not settings.get("use_server_defaults", True):
+            temp = settings.get("temperature")
+            top_p = settings.get("top_p")
+            max_tok = settings.get("max_tokens")
+            if temp is not None:
+                payload["temperature"] = float(temp)
+            if top_p is not None:
+                payload["top_p"] = float(top_p)
+            if max_tok:
+                payload["max_tokens"] = int(max_tok)
+
         start_time = time.time()
         token_count = 0
-        in_think_block = False
+        think_parser = ThinkTagStreamParser()
         tool_call_states = {}
 
         yield ("status", "⏳ Model promptu okuyor & analiz ediyor...")
@@ -624,23 +688,8 @@ class LLMClient:
                     content = delta.get("content")
                     if content:
                         token_count += 1
-                        if "<think>" in content:
-                            in_think_block = True
-                            parts = content.split("<think>")
-                            if parts[0]: yield ("chunk", parts[0])
-                            if len(parts) > 1 and parts[1]: yield ("thought", parts[1])
-                            continue
-                        if "</think>" in content:
-                            in_think_block = False
-                            parts = content.split("</think>")
-                            if parts[0]: yield ("thought", parts[0])
-                            if len(parts) > 1 and parts[1]: yield ("chunk", parts[1])
-                            continue
-
-                        if in_think_block:
-                            yield ("thought", content)
-                        else:
-                            yield ("chunk", content)
+                        for ev_kind, ev_text in think_parser.feed(content):
+                            yield (ev_kind, ev_text)
 
                     elapsed = time.time() - start_time
                     tps = round(token_count / elapsed, 1) if elapsed > 0 else 0
@@ -648,6 +697,9 @@ class LLMClient:
 
                 except Exception:
                     continue
+
+            for ev_kind, ev_text in think_parser.flush():
+                yield (ev_kind, ev_text)
 
             for idx, tdata in sorted(tool_call_states.items()):
                 if tdata.get("name"):

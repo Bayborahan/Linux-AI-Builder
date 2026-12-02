@@ -1,6 +1,6 @@
 import os
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QPushButton, QStackedWidget
+    QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QPushButton, QStackedWidget, QLineEdit
 )
 from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer
 from PyQt6.QtGui import QColor
@@ -13,7 +13,9 @@ from widgets.file_explorer import FileExplorerWidget
 from widgets.console_view import ConsoleViewWidget
 from widgets.plan_view import PlanViewWidget
 from widgets.timeline_view import TimelineViewWidget
+from widgets.native_preview_widget import NativePreviewWidget
 from core.bundler import PreviewBundler
+from core.native_preview import detect_native_gui_project
 from core.preview_server import preview_server
 from core.settings_manager import settings
 from core.i18n import i18n
@@ -94,6 +96,7 @@ class WorkspaceArea(QWidget):
         self.is_split_view = False
         self.is_terminal_open = True
         self.current_loaded_url = ""
+        self.preview_mode = "web"
 
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
@@ -182,6 +185,7 @@ class WorkspaceArea(QWidget):
         if self.file_explorer.current_project_dir:
             self.plan_view.set_project_dir(self.file_explorer.current_project_dir)
             self.timeline_view.set_project_dir(self.file_explorer.current_project_dir)
+            self.editor_tabs.update_git_branch(self.file_explorer.current_project_dir)
 
         QTimer.singleShot(100, self._warmup_web_engine)
 
@@ -205,6 +209,8 @@ class WorkspaceArea(QWidget):
         self.btn_rotate.setToolTip(i18n.t("preview_rotate"))
         self.btn_snapshot_ai.setToolTip(i18n.t("preview_snap_ai"))
         self.btn_ext_browser.setToolTip(i18n.t("preview_ext_browser"))
+        if hasattr(self, "txt_preview_url"):
+            self.txt_preview_url.setToolTip(i18n.t("preview_url_tooltip"))
 
     def _get_fe_width(self):
         sizes = self.workspace_splitter.sizes()
@@ -233,6 +239,7 @@ class WorkspaceArea(QWidget):
         p_layout.setSpacing(0)
 
         p_toolbar = QWidget()
+        self.preview_toolbar = p_toolbar
         p_toolbar.setFixedHeight(36)
         p_toolbar.setStyleSheet("background: #1e1e1e; border-bottom: 1px solid #333; padding: 2px 8px;")
         pt_layout = QHBoxLayout(p_toolbar)
@@ -277,6 +284,20 @@ class WorkspaceArea(QWidget):
         self.lbl_preview_title = QLabel(i18n.t("preview_title"))
         self.lbl_preview_title.setStyleSheet("color: #aaa; font-size: 11px; font-weight: bold;")
         pt_layout.addWidget(self.lbl_preview_title)
+
+        self.txt_preview_url = QLineEdit("/")
+        self.txt_preview_url.setFixedHeight(22)
+        self.txt_preview_url.setMinimumWidth(80)
+        self.txt_preview_url.setMaximumWidth(240)
+        self.txt_preview_url.setPlaceholderText("/index.html")
+        self.txt_preview_url.setToolTip(i18n.t("preview_url_tooltip"))
+        self.txt_preview_url.setStyleSheet(
+            "background: #141418; color: #94a3b8; border: 1px solid #2e2e36; "
+            "border-radius: 4px; padding: 1px 6px; font-family: monospace; font-size: 10.5px;"
+        )
+        self.txt_preview_url.returnPressed.connect(self._on_preview_url_entered)
+        pt_layout.addWidget(self.txt_preview_url, 1)
+
         pt_layout.addStretch()
 
         self.btn_inspect_ai = QPushButton(f" {i18n.t('preview_inspect')}")
@@ -340,6 +361,9 @@ class WorkspaceArea(QWidget):
 
         p_layout.addWidget(p_toolbar)
 
+        # Çift Modlu Önizleme Sahnesi (Sayfa 0: Web/React/PHP, Sayfa 1: Native Desktop GUI)
+        self.preview_mode_stack = QStackedWidget()
+
         # Ortalanmış Cihaz Sahnesi (Tablet/Mobil seçildiğinde ortada şık çerçeveyle durur)
         self.preview_stage = QWidget()
         self.preview_stage.setStyleSheet("background-color: #09090b;")
@@ -356,6 +380,7 @@ class WorkspaceArea(QWidget):
         self.web_engine.setStyleSheet("background-color: #0c0c0e;")
         self.web_engine.setPage(self.custom_page)
         self.web_engine.loadFinished.connect(self._on_preview_loaded)
+        self.web_engine.urlChanged.connect(self._on_preview_url_changed)
 
         we_settings = self.web_engine.settings()
         we_settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
@@ -367,8 +392,85 @@ class WorkspaceArea(QWidget):
         we_settings.setAttribute(QWebEngineSettings.WebAttribute.AllowRunningInsecureContent, True)
 
         stage_layout.addWidget(self.web_engine)
-        p_layout.addWidget(self.preview_stage, 1)
+        self.preview_mode_stack.addWidget(self.preview_stage)
+
+        self.native_preview = NativePreviewWidget()
+        self.native_preview.runtime_log_signal.connect(self._on_console_message)
+        self.native_preview.app_crashed_signal.connect(self._on_native_app_crashed)
+        self.preview_mode_stack.addWidget(self.native_preview)
+
+        p_layout.addWidget(self.preview_mode_stack, 1)
         return panel
+
+    def _on_preview_url_changed(self, qurl):
+        if not hasattr(self, "txt_preview_url"):
+            return
+        url_str = qurl.toString() if qurl else ""
+        if url_str.startswith("http://127.0.0.1:"):
+            path = qurl.path() or "/"
+            if qurl.hasQuery():
+                path += "?" + qurl.query()
+            self.txt_preview_url.setText(path)
+        elif url_str and url_str != "about:blank":
+            self.txt_preview_url.setText(url_str)
+
+    def _on_preview_url_entered(self):
+        raw = self.txt_preview_url.text().strip()
+        if not raw:
+            return
+        if raw.startswith(("http://", "https://")):
+            self.web_engine.load(QUrl(raw))
+        elif preview_server.is_running:
+            route = raw if raw.startswith("/") else f"/{raw}"
+            self.web_engine.load(QUrl(f"http://127.0.0.1:{preview_server.port}{route}"))
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        tb_bg = "#f8fafc" if is_light else "#1e1e1e"
+        tb_border = "#cbd5e1" if is_light else "#333333"
+        btn_bg = "#e2e8f0" if is_light else "#27272a"
+        btn_border = "#94a3b8" if is_light else "#3f3f46"
+        txt_col = "#0f172a" if is_light else "#e2e8f0"
+        muted_col = "#475569" if is_light else "#94a3b8"
+        url_bg = "#ffffff" if is_light else "#141418"
+
+        if hasattr(self, "preview_toolbar"):
+            self.preview_toolbar.setStyleSheet(f"background: {tb_bg}; border-bottom: 1px solid {tb_border}; padding: 2px 8px;")
+        if hasattr(self, "lbl_preview_title"):
+            self.lbl_preview_title.setStyleSheet(f"color: {muted_col}; font-size: 11px; font-weight: bold; background: transparent; border: none;")
+        if hasattr(self, "txt_preview_url"):
+            self.txt_preview_url.setStyleSheet(
+                f"background: {url_bg}; color: {txt_col}; border: 1px solid {btn_border}; "
+                f"border-radius: 4px; padding: 1px 6px; font-family: monospace; font-size: 10.5px;"
+            )
+            self.txt_preview_url.setToolTip(i18n.t("preview_url_tooltip"))
+        nav_css = f"QPushButton {{ background: {btn_bg}; border: 1px solid {btn_border}; color: {muted_col}; border-radius: 4px; font-size: 10px; }} QPushButton:hover {{ color: {txt_col}; background: {btn_border}; }}"
+        for nb in (self.btn_nav_back, self.btn_nav_forward, self.btn_nav_home):
+            nb.setStyleSheet(nav_css)
+        if hasattr(self, "native_preview"):
+            self.native_preview.update_ui_theme(theme_mode)
+
+    def _set_preview_toolbar_mode(self, mode):
+        is_web = (mode == "web")
+        for w in (
+            self.btn_nav_back, self.btn_nav_forward, self.btn_nav_home,
+            self.btn_inspect_ai, self.lbl_viewport_size,
+            self.btn_desktop, self.btn_tablet, self.btn_mobile, self.btn_ext_browser,
+        ):
+            w.setVisible(is_web)
+        if not is_web:
+            self.btn_rotate.hide()
+        else:
+            self.btn_rotate.setVisible(self.current_device_mode != "desktop")
+        if hasattr(self, "txt_preview_url"):
+            self.txt_preview_url.setReadOnly(not is_web)
+
+    def _on_native_app_crashed(self, summary):
+        if summary:
+            self.current_preview_errors.append(f"[Native GUI] {summary[:300]}")
+            self.console_view.add_log("error", f"[NATIVE_CRASH] {summary[:260]}", 1)
+            self.total_errors += 1
+            self.error_count_changed.emit(self.total_errors)
 
     def _reset_preview_to_root(self):
         """Tarayıcıyı 404'ten kurtarıp projenin kök sayfasına sıfırlar."""
@@ -449,10 +551,15 @@ class WorkspaceArea(QWidget):
 
     def _capture_preview_to_chat(self):
         import tempfile, time
-        pixmap = self.web_engine.grab()
-        if not pixmap.isNull():
-            img_path = os.path.join(tempfile.gettempdir(), f"preview_snap_{int(time.time())}.png")
-            pixmap.save(img_path, "PNG")
+        img_path = os.path.join(tempfile.gettempdir(), f"preview_snap_{int(time.time())}.png")
+        saved = False
+        if self.preview_mode == "native" and hasattr(self, "native_preview"):
+            saved = self.native_preview.capture_snapshot(img_path)
+        else:
+            pixmap = self.web_engine.grab()
+            if not pixmap.isNull():
+                saved = pixmap.save(img_path, "PNG")
+        if saved and os.path.exists(img_path):
             main_win = self.window()
             if hasattr(main_win, "chat_panel"):
                 main_win.chat_panel._on_image_pasted(img_path)
@@ -498,8 +605,11 @@ class WorkspaceArea(QWidget):
         for iss in issues:
             self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"])
             self.current_preview_errors.append(f"{iss['file']} (Satır {iss['line']}): {iss['message']}")
+        if issues:
+            self.total_errors += len(issues)
+            self.error_count_changed.emit(self.total_errors)
 
-        if file_path.endswith((".html", ".css", ".js", ".jsx", ".tsx", ".ts", ".php")):
+        if file_path.endswith((".html", ".css", ".js", ".jsx", ".tsx", ".ts", ".php", ".py", ".pyw", ".c", ".cpp", ".cc", ".h", ".hpp", ".rs")):
             self._preview_dirty = True
             if self.preview_panel.isVisible() or self.is_split_view:
                 self.reload_preview()
@@ -521,6 +631,26 @@ class WorkspaceArea(QWidget):
         proj_dir = self.file_explorer.current_project_dir
         if proj_dir and os.path.exists(proj_dir):
             proj_type = PreviewBundler.detect_project_type(proj_dir)
+            has_root_index_html = os.path.isfile(os.path.join(proj_dir, "index.html"))
+            native_spec = None if (proj_type in ("php", "react") or has_root_index_html) else detect_native_gui_project(proj_dir)
+
+            if native_spec:
+                preview_server.stop_server()
+                self.preview_mode = "native"
+                self.current_loaded_url = ""
+                self._set_preview_toolbar_mode("native")
+                self.preview_mode_stack.setCurrentWidget(self.native_preview)
+                if hasattr(self, "txt_preview_url"):
+                    self.txt_preview_url.setText(f"native://{native_spec.get('entry', '')}")
+                self.native_preview.launch_project(proj_dir, native_spec)
+                return
+
+            if self.preview_mode == "native":
+                self.native_preview.stop_preview()
+            self.preview_mode = "web"
+            self._set_preview_toolbar_mode("web")
+            self.preview_mode_stack.setCurrentWidget(self.preview_stage)
+
             target_url = ""
 
             if proj_type == "php":
@@ -547,6 +677,10 @@ class WorkspaceArea(QWidget):
                 # Gerçekten kökteyse arayüzü titretmeden tazele
                 self.web_engine.page().runJavaScript("window.location.reload();")
         else:
+            self.native_preview.stop_preview()
+            self.preview_mode = "web"
+            self._set_preview_toolbar_mode("web")
+            self.preview_mode_stack.setCurrentWidget(self.preview_stage)
             self.web_engine.setHtml(f"<h3 style='color:#888;text-align:center;margin-top:20%'>{i18n.t('preview_no_project')}</h3>")
 
     def _on_file_opened(self, file_path):
@@ -561,6 +695,7 @@ class WorkspaceArea(QWidget):
         self.terminal_dock.send_command(f'cd "{project_path}" && clear\n')
         self.plan_view.set_project_dir(project_path)
         self.timeline_view.set_project_dir(project_path)
+        self.editor_tabs.update_git_branch(project_path)
         if self.preview_panel.isVisible() or self.is_split_view:
             self.reload_preview()
 
@@ -571,6 +706,7 @@ class WorkspaceArea(QWidget):
         self.current_preview_errors = []
         self._preview_dirty = True
         self.current_loaded_url = ""
+        self.native_preview.stop_preview()
         preview_server.stop_server()
         self.web_engine.setHtml(f"<h3 style='color:#888;text-align:center;margin-top:20%'>{i18n.t('preview_no_project')}</h3>")
 

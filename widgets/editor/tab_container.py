@@ -2,7 +2,7 @@ import os
 import re
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
-    QTabWidget, QApplication, QStackedWidget, QSplitter, QLineEdit, QComboBox
+    QTabWidget, QApplication, QStackedWidget, QSplitter, QLineEdit, QComboBox, QMenu
 )
 from PyQt6.QtGui import QKeySequence, QShortcut, QColor
 from PyQt6.QtCore import pyqtSignal, QTimer, Qt, QEvent
@@ -10,12 +10,69 @@ from PyQt6.Qsci import QsciScintilla
 from core.settings_manager import settings
 from core.i18n import i18n
 from core.code_parser import HybridCodeParser
+from core.diagnostics import ProjectDiagnosticsEngine
 from ui.icons import get_svg_icon, get_app_logo_pixmap
-from widgets.editor.scintilla_editor import QScintillaEditor
+from widgets.editor.scintilla_editor import QScintillaEditor, compute_intraline_diff_ranges
 from widgets.editor.minimap import CodeMinimap
 from widgets.editor.inline_prompt import InlineAIPromptBar
 
 IDLE_RETURN_TIMEOUT_MS = 5000
+
+
+def read_git_branch(start_dir):
+    """Subprocess çalıştırmadan .git/HEAD dosyasından aktif dal adını okur."""
+    if not start_dir:
+        return ""
+    cur = os.path.abspath(start_dir)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(12):
+        git_entry = os.path.join(cur, ".git")
+        head_path = None
+        if os.path.isdir(git_entry):
+            head_path = os.path.join(git_entry, "HEAD")
+        elif os.path.isfile(git_entry):
+            try:
+                with open(git_entry, "r", encoding="utf-8", errors="replace") as gf:
+                    line = gf.read().strip()
+                if line.startswith("gitdir:"):
+                    gdir = line.split(":", 1)[1].strip()
+                    if not os.path.isabs(gdir):
+                        gdir = os.path.join(cur, gdir)
+                    head_path = os.path.join(gdir, "HEAD")
+            except Exception:
+                pass
+        if head_path and os.path.isfile(head_path):
+            try:
+                with open(head_path, "r", encoding="utf-8", errors="replace") as hf:
+                    content = hf.read().strip()
+                if content.startswith("ref:"):
+                    ref = content.split(":", 1)[1].strip()
+                    if ref.startswith("refs/heads/"):
+                        return ref[len("refs/heads/"):]
+                    return ref.split("/")[-1]
+                return content[:7] if content else ""
+            except Exception:
+                return ""
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def extract_diff_hunk_anchors(red_lines, green_lines):
+    """Bitişik değişen satırları bloklara (hunk) ayırır ve her bloğun başlangıç satırını döndürür."""
+    all_lines = sorted(set(red_lines or []) | set(green_lines or []))
+    if not all_lines:
+        return []
+    anchors = [all_lines[0]]
+    prev_ln = all_lines[0]
+    for ln in all_lines[1:]:
+        if ln - prev_ln > 1:
+            anchors.append(ln)
+        prev_ln = ln
+    return anchors
 
 class EditorTabContainer(QWidget):
     file_saved_signal = pyqtSignal(str)
@@ -29,9 +86,12 @@ class EditorTabContainer(QWidget):
         self.file_contents = {}
         self.turn_original_contents = {}
         self.file_diff_state = {}  # file_path -> (red_lines, green_lines)
+        self._diff_hunk_anchors = []
+        self._diff_hunk_cursor = -1
         self._last_streamed_text = {}
         self.active_edit_base_contents = {}
         self.current_active_path = ""
+        self.current_workspace_root = ""
 
         self.is_streaming = False
         self.streaming_file_path = ""
@@ -57,6 +117,10 @@ class EditorTabContainer(QWidget):
         # 1. Sekmeler
         self.tab_bar = QTabWidget()
         self.tab_bar.setTabsClosable(False)
+        self.tab_bar.tabBar().setMovable(True)
+        self.tab_bar.tabBar().tabMoved.connect(self._on_tab_moved)
+        self.tab_bar.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tab_bar.tabBar().customContextMenuRequested.connect(self._show_tab_context_menu)
         self.tab_bar.setStyleSheet("""
             QTabWidget::pane { border: none; background: #1e1e1e; }
             QTabBar { background: #18181b; border-bottom: 1px solid #27272a; }
@@ -96,6 +160,39 @@ class EditorTabContainer(QWidget):
         bc_layout.addWidget(self.btn_jump_live)
 
         bc_layout.addStretch()
+
+        # Non-blocking Değişiklik Gezgini (▲ / ▼ + +add/-del özeti)
+        self.diff_nav_box = QWidget()
+        self.diff_nav_box.setStyleSheet("background: transparent; border: none;")
+        dn_layout = QHBoxLayout(self.diff_nav_box)
+        dn_layout.setContentsMargins(0, 0, 0, 0)
+        dn_layout.setSpacing(3)
+
+        self.lbl_diff_stats = QLabel("")
+        self.lbl_diff_stats.setStyleSheet(
+            "color: #4ade80; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.35); "
+            "border-radius: 4px; padding: 1px 6px; font-family: monospace; font-size: 10px; font-weight: bold;"
+        )
+        dn_layout.addWidget(self.lbl_diff_stats)
+
+        self.btn_diff_prev = QPushButton("▲")
+        self.btn_diff_prev.setFixedSize(20, 20)
+        self.btn_diff_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_diff_prev.setToolTip(i18n.t("diff_prev_change"))
+        self.btn_diff_prev.setStyleSheet("QPushButton { background: #27272a; color: #e2e8f0; border: 1px solid #3f3f46; border-radius: 4px; font-size: 9px; } QPushButton:hover { background: #3f3f46; }")
+        self.btn_diff_prev.clicked.connect(lambda: self.navigate_diff_hunk(-1))
+        dn_layout.addWidget(self.btn_diff_prev)
+
+        self.btn_diff_next = QPushButton("▼")
+        self.btn_diff_next.setFixedSize(20, 20)
+        self.btn_diff_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_diff_next.setToolTip(i18n.t("diff_next_change"))
+        self.btn_diff_next.setStyleSheet("QPushButton { background: #27272a; color: #e2e8f0; border: 1px solid #3f3f46; border-radius: 4px; font-size: 9px; } QPushButton:hover { background: #3f3f46; }")
+        self.btn_diff_next.clicked.connect(lambda: self.navigate_diff_hunk(1))
+        dn_layout.addWidget(self.btn_diff_next)
+
+        self.diff_nav_box.hide()
+        bc_layout.addWidget(self.diff_nav_box)
 
         # Sembol / Fonksiyon Gezgini (Outline Jump)
         self.cb_symbols = QComboBox()
@@ -210,6 +307,22 @@ class EditorTabContainer(QWidget):
         db_layout.addWidget(self.lbl_diff_info)
         db_layout.addStretch()
 
+        self.btn_split_diff_prev = QPushButton("▲")
+        self.btn_split_diff_prev.setFixedSize(24, 22)
+        self.btn_split_diff_prev.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_split_diff_prev.setToolTip(i18n.t("diff_prev_change"))
+        self.btn_split_diff_prev.setStyleSheet("QPushButton { background: #27272a; color: #e2e8f0; border: 1px solid #3f3f46; border-radius: 4px; font-size: 10px; } QPushButton:hover { background: #3f3f46; }")
+        self.btn_split_diff_prev.clicked.connect(lambda: self.navigate_diff_hunk(-1))
+        db_layout.addWidget(self.btn_split_diff_prev)
+
+        self.btn_split_diff_next = QPushButton("▼")
+        self.btn_split_diff_next.setFixedSize(24, 22)
+        self.btn_split_diff_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_split_diff_next.setToolTip(i18n.t("diff_next_change"))
+        self.btn_split_diff_next.setStyleSheet("QPushButton { background: #27272a; color: #e2e8f0; border: 1px solid #3f3f46; border-radius: 4px; font-size: 10px; } QPushButton:hover { background: #3f3f46; }")
+        self.btn_split_diff_next.clicked.connect(lambda: self.navigate_diff_hunk(1))
+        db_layout.addWidget(self.btn_split_diff_next)
+
         self.btn_switch_single = QPushButton("✕ Tekil Görünüme Dön")
         self.btn_switch_single.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_switch_single.setStyleSheet("background: #27272a; color: #e2e8f0; font-size: 11px; border: 1px solid #3f3f46; border-radius: 4px; padding: 3px 8px;")
@@ -296,6 +409,14 @@ class EditorTabContainer(QWidget):
         sb_layout = QHBoxLayout(self.status_bar)
         sb_layout.setContentsMargins(8, 0, 8, 0)
         sb_layout.setSpacing(12)
+
+        self.lbl_git_branch = QLabel("")
+        self.lbl_git_branch.setStyleSheet(
+            "color: #a78bfa; background: rgba(167, 139, 250, 0.12); border: 1px solid rgba(167, 139, 250, 0.3); "
+            "border-radius: 3px; padding: 0px 6px; font-family: monospace; font-size: 10px; font-weight: bold;"
+        )
+        self.lbl_git_branch.hide()
+        sb_layout.addWidget(self.lbl_git_branch)
 
         self.lbl_cursor_pos = QLabel("Ln 1, Col 1")
         self.lbl_cursor_pos.setStyleSheet("color: #a1a1aa; font-family: monospace; font-size: 10px;")
@@ -412,8 +533,10 @@ class EditorTabContainer(QWidget):
         if hasattr(self, "lbl_welcome_shortcuts"):
             self.lbl_welcome_shortcuts.setText(
                 f"Ctrl+P · {i18n.t('welcome_hint_quick_open')}   |   "
+                f"Ctrl+Shift+F · {i18n.t('welcome_hint_global_search')}   |   "
                 f"Ctrl+K · {i18n.t('welcome_hint_inline_ai')}\n"
                 f"Ctrl+F · {i18n.t('welcome_hint_find')}   |   "
+                f"Ctrl+D · {i18n.t('welcome_hint_multicursor')}   |   "
                 f"Ctrl+S · {i18n.t('welcome_hint_save')}"
             )
 
@@ -422,7 +545,11 @@ class EditorTabContainer(QWidget):
         bg_bar = "#f8fafc" if is_light else "#18181b"
         bg_tab = "#e2e8f0" if is_light else "#18181b"
         bg_tab_sel = "#ffffff" if is_light else "#1e1e1e"
+        bg_input = "#ffffff" if is_light else "#1e1e24"
+        bg_btn = "#e2e8f0" if is_light else "#27272a"
         border = "#cbd5e1" if is_light else "#27272a"
+        border_ctrl = "#94a3b8" if is_light else "#3f3f46"
+        txt_main = "#0f172a" if is_light else "#e2e8f0"
         txt_muted = "#475569" if is_light else "#94a3b8"
         accent = "#0284c7" if is_light else "#38bdf8"
 
@@ -437,13 +564,32 @@ class EditorTabContainer(QWidget):
             QTabBar::tab:selected {{
                 background: {bg_tab_sel}; color: {accent}; border-top: 2px solid {accent}; font-weight: 600;
             }}
-            QTabBar::tab:hover:!selected {{ background: {"#f1f5f9" if is_light else "#202024"}; color: {"#0f172a" if is_light else "#e2e8f0"}; }}
+            QTabBar::tab:hover:!selected {{ background: {"#f1f5f9" if is_light else "#202024"}; color: {txt_main}; }}
         """)
         self.breadcrumb_bar.setStyleSheet(f"background-color: {bg_bar}; border-bottom: 1px solid {border}; padding: 0 8px;")
         self.status_bar.setStyleSheet(f"background: {bg_bar}; border-top: 1px solid {border}; padding: 0 8px;")
         self.find_bar.setStyleSheet(f"background: {bg_bar}; border-bottom: 1px solid {border}; padding: 2px 8px;")
         self.lbl_filepath.setStyleSheet(f"color: {txt_muted}; font-size: 11px; font-family: monospace; border: none; background: transparent;")
-        self.btn_copy.setStyleSheet(f"background: {bg_tab_sel}; color: {'#0f172a' if is_light else '#eee'}; border: 1px solid {border}; border-radius: 4px; padding: 2px 8px; font-size: 10px;")
+        self.btn_copy.setStyleSheet(f"background: {bg_tab_sel}; color: {txt_main}; border: 1px solid {border}; border-radius: 4px; padding: 2px 8px; font-size: 10px;")
+        self.cb_symbols.setStyleSheet(f"QComboBox {{ background: {bg_input}; color: {accent}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 1px 6px; font-size: 10.5px; font-family: monospace; }} QComboBox::drop-down {{ border: none; }}")
+        self.btn_find_bar.setStyleSheet(f"background: transparent; color: {txt_muted}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 1px 6px; font-size: 10px;")
+        self.btn_minimap.setStyleSheet(f"background: transparent; color: {txt_muted}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 1px 6px; font-size: 10px;")
+        self.txt_find.setStyleSheet(f"background: {bg_input}; color: {txt_main}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 2px 6px; font-size: 11px;")
+        self.txt_replace.setStyleSheet(f"background: {bg_input}; color: {txt_main}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 2px 6px; font-size: 11px;")
+        self.txt_goto_line.setStyleSheet(f"background: {bg_input}; color: {accent}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 2px 6px; font-size: 11px;")
+        self.btn_f_next.setStyleSheet(f"background: {bg_btn}; color: {txt_main}; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 2px 8px; font-size: 10.5px;")
+
+        diff_bg = "#f5f3ff" if is_light else "#1a1625"
+        diff_txt = "#6d28d9" if is_light else "#d8b4fe"
+        self.diff_banner.setStyleSheet(f"background-color: {diff_bg}; border-bottom: 1px solid #7c3aed; padding: 2px 8px;")
+        self.lbl_diff_info.setStyleSheet(f"color: {diff_txt}; font-size: 11px; border: none; background: transparent;")
+        self.lbl_left_hdr.setStyleSheet(f"background: {bg_bar}; color: {'#dc2626' if is_light else '#f87171'}; font-size: 10px; font-weight: bold; border-bottom: 1px solid {border};")
+        self.lbl_right_hdr.setStyleSheet(f"background: {bg_bar}; color: {'#059669' if is_light else '#4ade80'}; font-size: 10px; font-weight: bold; border-bottom: 1px solid {border};")
+        self.btn_switch_single.setStyleSheet(f"background: {bg_btn}; color: {txt_main}; font-size: 11px; border: 1px solid {border_ctrl}; border-radius: 4px; padding: 3px 8px;")
+
+        nav_btn_css = f"QPushButton {{ background: {bg_btn}; color: {txt_main}; border: 1px solid {border_ctrl}; border-radius: 4px; font-size: 9px; }} QPushButton:hover {{ background: {border_ctrl}; }}"
+        for b in (self.btn_diff_prev, self.btn_diff_next, self.btn_split_diff_prev, self.btn_split_diff_next):
+            b.setStyleSheet(nav_btn_css)
 
         if hasattr(self, "lbl_welcome_logo"):
             self.lbl_welcome_logo.setPixmap(get_app_logo_pixmap(64, color="#475569" if is_light else "#94a3b8"))
@@ -579,6 +725,10 @@ class EditorTabContainer(QWidget):
             self.lbl_spaces.setText(i18n.t("status_bar_shortcuts"))
         self.cb_symbols.setToolTip(i18n.t("symbol_jump_tooltip"))
         self.btn_find_bar.setToolTip(i18n.t("find_btn_tooltip"))
+        self.btn_diff_prev.setToolTip(i18n.t("diff_prev_change"))
+        self.btn_diff_next.setToolTip(i18n.t("diff_next_change"))
+        self.btn_split_diff_prev.setToolTip(i18n.t("diff_prev_change"))
+        self.btn_split_diff_next.setToolTip(i18n.t("diff_next_change"))
         if self.cb_symbols.count() > 0:
             self.cb_symbols.setItemText(0, i18n.t("symbol_jump"))
             self.cb_symbols.setItemIcon(0, get_svg_icon("zap", color="#38bdf8", size=12))
@@ -630,12 +780,111 @@ class EditorTabContainer(QWidget):
         self.btn_jump_live.setText(i18n.t("btn_jump_live").replace("{sec}", str(self.countdown_seconds)))
 
     def eventFilter(self, watched, event):
+        if watched is self.tab_bar.tabBar() and event.type() == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.MiddleButton:
+                tab_idx = self.tab_bar.tabBar().tabAt(event.pos())
+                if tab_idx >= 0:
+                    path = self.tab_bar.tabBar().tabData(tab_idx)
+                    if path:
+                        self._close_tab_by_path(path)
+                        return True
         if self.is_streaming:
             if event.type() in (QEvent.Type.Wheel, QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
                 self._pause_live_follow()
             elif event.type() == QEvent.Type.MouseMove and event.buttons() != Qt.MouseButton.NoButton:
                 self._pause_live_follow()
         return super().eventFilter(watched, event)
+
+    def _sync_open_files_from_tab_bar(self):
+        new_map = {}
+        tb = self.tab_bar.tabBar()
+        for i in range(self.tab_bar.count()):
+            p = tb.tabData(i)
+            if p:
+                new_map[p] = i
+        self.open_files = new_map
+
+    def _on_tab_moved(self, _from_idx, _to_idx):
+        self._sync_open_files_from_tab_bar()
+
+    def _show_tab_context_menu(self, pos):
+        tb = self.tab_bar.tabBar()
+        tab_idx = tb.tabAt(pos)
+        if tab_idx < 0:
+            return
+        target_path = tb.tabData(tab_idx)
+        if not target_path:
+            return
+
+        menu = QMenu(self)
+        act_close = menu.addAction(i18n.t("tab_ctx_close"))
+        act_close_others = menu.addAction(i18n.t("tab_ctx_close_others"))
+        act_close_all = menu.addAction(i18n.t("tab_ctx_close_all"))
+        menu.addSeparator()
+        act_copy_path = menu.addAction(i18n.t("ctx_copy_path"))
+
+        chosen = menu.exec(tb.mapToGlobal(pos))
+        if chosen == act_close:
+            self._close_tab_by_path(target_path)
+        elif chosen == act_close_others:
+            for p in list(self.open_files.keys()):
+                if p != target_path:
+                    self._close_tab_by_path(p)
+        elif chosen == act_close_all:
+            self.close_all_tabs()
+        elif chosen == act_copy_path:
+            rel = (
+                os.path.relpath(target_path, self.current_workspace_root)
+                if self.current_workspace_root and target_path.startswith(self.current_workspace_root)
+                else target_path
+            )
+            QApplication.clipboard().setText(rel)
+
+    def update_git_branch(self, project_dir=""):
+        target = project_dir or self.current_workspace_root or self.current_active_path
+        if project_dir:
+            self.current_workspace_root = os.path.abspath(project_dir)
+        branch = read_git_branch(target)
+        if branch:
+            self.lbl_git_branch.setText(f"⎇ {branch}")
+            self.lbl_git_branch.show()
+        else:
+            self.lbl_git_branch.hide()
+
+    def refresh_diagnostics_for_active_file(self):
+        if not self.current_active_path or not os.path.isfile(self.current_active_path):
+            self.editor.clear_diagnostics()
+            return
+        issues = ProjectDiagnosticsEngine.audit_file(self.current_active_path)
+        self.editor.set_diagnostics(issues)
+
+    def _update_diff_nav_ui(self, red_lines=None, green_lines=None):
+        anchors = extract_diff_hunk_anchors(red_lines, green_lines)
+        self._diff_hunk_anchors = anchors
+        if not anchors:
+            self._diff_hunk_cursor = -1
+            self.diff_nav_box.hide()
+            return
+        if self._diff_hunk_cursor < 0 or self._diff_hunk_cursor >= len(anchors):
+            self._diff_hunk_cursor = 0
+        add_cnt = len(green_lines or [])
+        del_cnt = len(red_lines or [])
+        self.lbl_diff_stats.setText(f"+{add_cnt} -{del_cnt} · {self._diff_hunk_cursor + 1}/{len(anchors)}")
+        self.diff_nav_box.show()
+
+    def navigate_diff_hunk(self, step):
+        if not self._diff_hunk_anchors:
+            return
+        total = len(self._diff_hunk_anchors)
+        self._diff_hunk_cursor = (self._diff_hunk_cursor + step) % total
+        target_line = self._diff_hunk_anchors[self._diff_hunk_cursor]
+        red_lines, green_lines = self.file_diff_state.get(self.current_active_path, ([], []))
+        self.lbl_diff_stats.setText(f"+{len(green_lines)} -{len(red_lines)} · {self._diff_hunk_cursor + 1}/{total}")
+        if self.editor_stack.currentIndex() == 1:
+            self.diff_editor_left.center_line(target_line)
+            self.diff_editor_right.center_line(target_line)
+        else:
+            self.editor.center_line(target_line)
 
     def _on_idle_return_timeout(self):
         self._force_return_to_live()
@@ -681,6 +930,16 @@ class EditorTabContainer(QWidget):
                 self.editor.mark_line_deleted(l)
             for l in green_lines:
                 self.editor.mark_line_added(l)
+            if not self.is_streaming:
+                orig = self.turn_original_contents.get(file_path, "")
+                cur = self.file_contents.get(file_path, self.editor.text())
+                if orig and cur and orig != cur:
+                    _left_r, right_r = compute_intraline_diff_ranges(orig, cur)
+                    if right_r:
+                        self.editor.highlight_word_diff_ranges(right_r, is_added=True)
+            self._update_diff_nav_ui(red_lines, green_lines)
+        else:
+            self._update_diff_nav_ui([], [])
         self.minimap.update()
 
     def _toggle_minimap(self):
@@ -738,6 +997,13 @@ class EditorTabContainer(QWidget):
         for l in add_lines:
             self.diff_editor_right.mark_line_added(l)
 
+        left_word_ranges, right_word_ranges = compute_intraline_diff_ranges(original_code, new_code)
+        if left_word_ranges:
+            self.diff_editor_left.highlight_word_diff_ranges(left_word_ranges, is_added=False)
+        if right_word_ranges:
+            self.diff_editor_right.highlight_word_diff_ranges(right_word_ranges, is_added=True)
+        self._update_diff_nav_ui(del_lines, add_lines)
+
         self.diff_banner.show()
         self.editor_stack.setCurrentIndex(1)
         self.diff_splitter.setSizes([max(200, self.width() // 2), max(200, self.width() // 2)])
@@ -785,6 +1051,7 @@ class EditorTabContainer(QWidget):
                     idx = self.open_files[self.current_active_path]
                     self.tab_bar.setTabText(idx, fname)
                 self._rebuild_symbol_outline(text)
+                self.refresh_diagnostics_for_active_file()
             except Exception as e:
                 print("Dosya diske yazılamadı:", e)
 
@@ -822,6 +1089,7 @@ class EditorTabContainer(QWidget):
             QPushButton:hover { background-color: rgba(239, 68, 68, 0.45); }
         """)
         close_btn.clicked.connect(lambda _, p=file_path: self._close_tab_by_path(p))
+        self.tab_bar.tabBar().setTabData(idx, file_path)
         self.tab_bar.tabBar().setTabButton(idx, self.tab_bar.tabBar().ButtonPosition.RightSide, close_btn)
         self.open_files[file_path] = idx
         self.tab_bar.blockSignals(False)
@@ -874,6 +1142,9 @@ class EditorTabContainer(QWidget):
         self._apply_saved_diff_markers(file_path)
         self.minimap.set_filename(filename)
         self._rebuild_symbol_outline(content)
+        self.update_git_branch()
+        if not self.is_streaming:
+            self.refresh_diagnostics_for_active_file()
 
     def update_live_stream_content(self, file_path, partial_content):
         filename = os.path.basename(file_path)
@@ -1084,7 +1355,9 @@ class EditorTabContainer(QWidget):
         self.btn_jump_live.hide()
         if self.current_active_path:
             self.lbl_filepath.setText(self.current_active_path)
+            self._apply_saved_diff_markers(self.current_active_path)
             self._rebuild_symbol_outline(self.editor.text())
+            self.refresh_diagnostics_for_active_file()
         self.minimap.update()
         if self.editor_stack.currentIndex() == 1 and self.current_active_path:
             orig = self.turn_original_contents.get(self.current_active_path, '')
@@ -1105,12 +1378,17 @@ class EditorTabContainer(QWidget):
     def _on_tab_changed(self, index):
         if index < 0:
             return
-        for path, idx in self.open_files.items():
+        path = self.tab_bar.tabBar().tabData(index)
+        if path:
+            self.open_file(path, user_initiated=True)
+            return
+        for p, idx in self.open_files.items():
             if idx == index:
-                self.open_file(path, user_initiated=True)
+                self.open_file(p, user_initiated=True)
                 break
 
     def _close_tab_by_path(self, target_path):
+        self._sync_open_files_from_tab_bar()
         if target_path in self.open_files:
             idx = self.open_files[target_path]
             del self.open_files[target_path]
@@ -1118,14 +1396,7 @@ class EditorTabContainer(QWidget):
             self.turn_original_contents.pop(target_path, None)
             self.file_diff_state.pop(target_path, None)
             self.tab_bar.removeTab(idx)
-
-            new_map = {}
-            for i in range(self.tab_bar.count()):
-                for p, old_i in list(self.open_files.items()):
-                    if p not in new_map and self.tab_bar.tabText(i).startswith(os.path.basename(p)):
-                        new_map[p] = i
-                        break
-            self.open_files = new_map
+            self._sync_open_files_from_tab_bar()
 
             if self.tab_bar.count() == 0:
                 self.close_all_tabs()
@@ -1140,12 +1411,16 @@ class EditorTabContainer(QWidget):
             return
         old_dir = os.path.abspath(old_dir)
         new_dir = os.path.abspath(new_dir)
+        self.current_workspace_root = new_dir
 
         new_open = {}
+        tb = self.tab_bar.tabBar()
         for p, idx in list(self.open_files.items()):
             if p.startswith(old_dir + os.sep):
                 rel = os.path.relpath(p, old_dir)
-                new_open[os.path.join(new_dir, rel)] = idx
+                new_p = os.path.join(new_dir, rel)
+                new_open[new_p] = idx
+                tb.setTabData(idx, new_p)
             else:
                 new_open[p] = idx
         self.open_files = new_open

@@ -280,6 +280,8 @@ class FlyoutMenu(QWidget):
         self.lbl_models_title.setText(i18n.t("flyout_models_title"))
         self.lbl_provider.setText(i18n.t("flyout_provider_label"))
         self.lbl_endpoint.setText(i18n.t("flyout_endpoint_label"))
+        self.lbl_api_key.setText(i18n.t("flyout_api_key_label"))
+        self.txt_api_key.setPlaceholderText(i18n.t("flyout_api_key_placeholder"))
         self.btn_scan.setText(i18n.t("flyout_btn_scan"))
         self.lbl_active_model.setText(i18n.t("flyout_active_model"))
         self.srv_note.setText(i18n.t("flyout_server_note"))
@@ -547,6 +549,16 @@ class FlyoutMenu(QWidget):
         self.txt_endpoint.setText(cur_ep)
         self.txt_endpoint.textChanged.connect(self._on_endpoint_text_changed)
         layout.addWidget(self.txt_endpoint)
+
+        self.lbl_api_key = QLabel(i18n.t("flyout_api_key_label"))
+        layout.addWidget(self.lbl_api_key)
+        self.txt_api_key = QLineEdit()
+        self.txt_api_key.setFixedHeight(32)
+        self.txt_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.txt_api_key.setPlaceholderText(i18n.t("flyout_api_key_placeholder"))
+        self.txt_api_key.setText(settings.get_api_key())
+        self.txt_api_key.textChanged.connect(lambda txt: settings.set("api_key", txt.strip()))
+        layout.addWidget(self.txt_api_key)
 
         h_box = QHBoxLayout()
         self.btn_scan = QPushButton(i18n.t("flyout_btn_scan"))
@@ -962,14 +974,19 @@ class FlyoutMenu(QWidget):
         self.lbl_upd_status.setText(i18n.t("update_status_downloading").replace("{file}", asset_name))
         self.lbl_upd_status.setStyleSheet("color: #38bdf8; font-size: 11px; border: none; background: transparent;")
 
-        self._update_install_worker = UpdateInstallWorker(asset_url, asset_name, pkg_fmt)
+        self._update_install_worker = UpdateInstallWorker(
+            asset_url, asset_name, pkg_fmt, checksum_url=info.get("checksum_url", "")
+        )
         self._update_install_worker.progress_changed.connect(self.upd_progress.setValue)
         self._update_install_worker.status_changed.connect(self._on_install_stage_changed)
         self._update_install_worker.install_finished.connect(self._on_install_finished)
         self._update_install_worker.start()
 
     def _on_install_stage_changed(self, st):
-        if st == "installing":
+        if st == "verifying":
+            self.lbl_upd_status.setText(i18n.t("update_status_verifying"))
+            self.lbl_upd_status.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: bold; border: none; background: transparent;")
+        elif st == "installing":
             self.lbl_upd_status.setText(i18n.t("update_status_installing"))
             self.lbl_upd_status.setStyleSheet("color: #facc15; font-size: 11px; font-weight: bold; border: none; background: transparent;")
 
@@ -990,6 +1007,9 @@ class FlyoutMenu(QWidget):
         elif status_code == "cancelled":
             self.lbl_upd_status.setText(i18n.t("update_status_cancelled"))
             self.lbl_upd_status.setStyleSheet("color: #facc15; font-size: 11px; border: none; background: transparent;")
+        elif status_code == "checksum_mismatch":
+            self.lbl_upd_status.setText(i18n.t("update_checksum_failed").replace("{err}", detail))
+            self.lbl_upd_status.setStyleSheet("color: #ef4444; font-size: 11px; font-weight: bold; border: none; background: transparent;")
         else:
             self.lbl_upd_status.setText(i18n.t("update_status_error").replace("{err}", detail))
             self.lbl_upd_status.setStyleSheet("color: #ef4444; font-size: 11px; border: none; background: transparent;")
@@ -1012,7 +1032,7 @@ class FlyoutMenu(QWidget):
         self.lbl_status.setText(i18n.t("flyout_status_connecting"))
         self.lbl_status.setStyleSheet("color: #facc15; font-size: 12px;")
 
-        self.worker = ModelScannerWorker(p, ep)
+        self.worker = ModelScannerWorker(p, ep, api_key=self.txt_api_key.text().strip())
         self.worker.scan_complete.connect(self._on_scan_result)
         self.worker.start()
 

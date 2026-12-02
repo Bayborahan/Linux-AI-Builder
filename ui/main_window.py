@@ -10,6 +10,7 @@ from core.i18n import i18n
 from core.settings_manager import settings
 from core.system_monitor import SystemMonitor
 from core.project_runner import ProjectRunner
+from core.native_preview import detect_native_gui_project
 from core.preview_server import preview_server
 from ui.workspace import WorkspaceArea
 from ui.icons import get_svg_icon, get_app_logo_icon, get_app_logo_pixmap
@@ -18,6 +19,7 @@ from widgets.segmented_tabs import SegmentedTabs
 from widgets.flyout_menu import FlyoutMenu
 from widgets.chat_sidebar import ChatSidebarWidget
 from widgets.quick_open_dialog import QuickOpenDialog
+from widgets.project_search_dialog import ProjectSearchDialog
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -76,6 +78,13 @@ class MainWindow(QMainWindow):
         self.quick_open_dlg.file_selected.connect(self.workspace.editor_tabs.open_file)
         self.quick_open_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
         self.quick_open_shortcut.activated.connect(self._open_quick_open_dialog)
+
+        self.project_search_dlg = ProjectSearchDialog(self)
+        self.project_search_dlg.match_selected.connect(self._on_global_search_match)
+        self.project_search_shortcut = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
+        self.project_search_shortcut.activated.connect(self._open_project_search_dialog)
+
+        self.workspace.error_count_changed.connect(self.segmented_tabs.set_console_error_count)
 
         self._setup_system_tray()
         self.apply_tray_settings()
@@ -168,6 +177,7 @@ class MainWindow(QMainWindow):
         if self.tray_icon:
             self.tray_icon.hide()
         self._save_splitter_sizes()
+        self.workspace.native_preview.stop_preview()
         self.workspace.terminal_dock.close_all_sessions()
         preview_server.stop_server()
         QApplication.instance().quit()
@@ -175,6 +185,19 @@ class MainWindow(QMainWindow):
     def _open_quick_open_dialog(self):
         p_dir = self.workspace.file_explorer.current_project_dir
         self.quick_open_dlg.show_dialog(p_dir, self)
+
+    def _open_project_search_dialog(self):
+        p_dir = self.workspace.file_explorer.current_project_dir
+        sel = self.workspace.editor_tabs.editor.selectedText().strip()
+        if "\n" in sel:
+            sel = ""
+        self.project_search_dlg.show_dialog(p_dir, self, initial_query=sel)
+
+    def _on_global_search_match(self, file_path, line_no):
+        self.workspace.set_active_tab("code")
+        if hasattr(self, "segmented_tabs"):
+            self.segmented_tabs.set_current_index(0)
+        self.workspace.editor_tabs.goto_line(file_path, line_no)
 
     def _on_inline_ai_submitted(self, file_path, selected_code, prompt):
         clean_f = os.path.basename(file_path) if file_path else "kod"
@@ -204,6 +227,7 @@ class MainWindow(QMainWindow):
 
         if self.tray_icon:
             self.tray_icon.hide()
+        self.workspace.native_preview.stop_preview()
         self.workspace.terminal_dock.close_all_sessions()
         preview_server.stop_server()
         super().closeEvent(event)
@@ -235,11 +259,12 @@ class MainWindow(QMainWindow):
     def _on_run_clicked(self):
         p_dir = self.workspace.file_explorer.current_project_dir
         action_type, command = ProjectRunner.detect_run_action(p_dir)
+        is_native_gui = (action_type != "preview") and bool(detect_native_gui_project(p_dir))
 
-        if action_type == "preview":
-            self.workspace.reload_preview()
-            if not self.workspace.is_split_view:
+        if action_type == "preview" or is_native_gui:
+            if not self.workspace.is_split_view and not self.workspace.preview_panel.isVisible():
                 self.workspace.toggle_split_view()
+            self.workspace.reload_preview()
         else:
             if not self.workspace.is_terminal_open:
                 self.workspace.toggle_terminal()
@@ -301,6 +326,7 @@ class MainWindow(QMainWindow):
         self.chat_panel.update_ui_theme(theme_mode)
         self.workspace.editor_tabs.update_ui_theme(theme_mode)
         self.workspace.file_explorer.update_ui_theme(theme_mode)
+        self.workspace.update_ui_theme(theme_mode)
         if hasattr(self, "flyout_menu"):
             self.flyout_menu.update_ui_theme(theme_mode)
 

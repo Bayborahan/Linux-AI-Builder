@@ -675,12 +675,61 @@ class ChatSidebarWidget(QWidget):
             workspace.editor_tabs.remap_workspace_paths(old_dir, new_dir)
             workspace.file_explorer.set_root_directory(new_dir, trigger_sync=True)
 
+    @staticmethod
+    def _safe_workspace_path(project_dir, rel_path):
+        if not project_dir or not rel_path:
+            return None
+        ws_real = os.path.realpath(project_dir)
+        clean = str(rel_path).strip().replace("\\", "/").lstrip("/")
+        cand_real = os.path.realpath(os.path.join(ws_real, clean))
+        try:
+            if os.path.commonpath([ws_real, cand_real]) != ws_real:
+                return None
+        except ValueError:
+            return None
+        return cand_real
+
+    def _on_command_confirm_requested(self, req_id, kind, detail):
+        worker = self.agent_worker
+        if not worker:
+            return
+        title = i18n.t("confirm_pkg_title") if kind == "install_package" else i18n.t("confirm_cmd_title")
+        msg_tpl = i18n.t("confirm_pkg_msg") if kind == "install_package" else i18n.t("confirm_cmd_msg")
+        reply = QMessageBox.question(
+            self,
+            title,
+            msg_tpl.replace("{cmd}", detail),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        worker.resolve_command_confirmation(req_id, reply == QMessageBox.StandardButton.Yes)
+
+    def _on_preview_js_requested(self, req_id, js_code):
+        worker = self.agent_worker
+        if not worker:
+            return
+        main_win = self.window()
+        workspace = getattr(main_win, "workspace", None)
+        web_engine = getattr(workspace, "web_engine", None) if workspace else None
+        if web_engine and getattr(workspace, "current_loaded_url", ""):
+            try:
+                web_engine.page().runJavaScript(
+                    js_code,
+                    lambda result, w=worker, rid=req_id: w.resolve_preview_js(rid, result),
+                )
+                return
+            except Exception:
+                pass
+        worker.resolve_preview_js(req_id, None)
+
     def _on_file_creation_started(self, rel_path):
         main_win = self.window()
         workspace = getattr(main_win, "workspace", None)
         if workspace and rel_path:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/")))
+            full_path = self._safe_workspace_path(p_dir, rel_path)
+            if not full_path:
+                return
             os.makedirs(os.path.dirname(full_path), exist_ok=True)
             if not os.path.exists(full_path):
                 with open(full_path, "w", encoding="utf-8") as f:
@@ -701,7 +750,9 @@ class ChatSidebarWidget(QWidget):
         workspace = getattr(main_win, "workspace", None)
         if workspace and rel_path:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/")))
+            full_path = self._safe_workspace_path(p_dir, rel_path)
+            if not full_path:
+                return
             workspace.editor_tabs.update_live_stream_content(full_path, partial_code)
 
     def _on_live_edit_started(self, rel_path, search_str):
@@ -709,7 +760,9 @@ class ChatSidebarWidget(QWidget):
         workspace = getattr(main_win, "workspace", None)
         if workspace and rel_path:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/")))
+            full_path = self._safe_workspace_path(p_dir, rel_path)
+            if not full_path:
+                return
             if not workspace.center_widget.isVisible() and not workspace.is_split_view:
                 workspace.set_active_tab("code")
                 if hasattr(main_win, "segmented_tabs"):
@@ -721,7 +774,9 @@ class ChatSidebarWidget(QWidget):
         workspace = getattr(main_win, "workspace", None)
         if workspace and rel_path:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/")))
+            full_path = self._safe_workspace_path(p_dir, rel_path)
+            if not full_path:
+                return
             workspace.editor_tabs.on_live_edit_stream(full_path, search_str, partial_replace)
 
     def send_message(self):
@@ -804,6 +859,8 @@ class ChatSidebarWidget(QWidget):
         self.agent_worker.live_edit_started_signal.connect(self._on_live_edit_started)
         self.agent_worker.live_edit_stream_signal.connect(self._on_live_edit_stream)
         self.agent_worker.file_modified_signal.connect(self._on_file_modified)
+        self.agent_worker.command_confirm_requested.connect(self._on_command_confirm_requested)
+        self.agent_worker.preview_js_requested.connect(self._on_preview_js_requested)
         self.agent_worker.error_occurred.connect(self._on_error)
         self.agent_worker.agent_finished.connect(self._on_agent_finished)
         self.agent_worker.start()
@@ -850,8 +907,8 @@ class ChatSidebarWidget(QWidget):
         workspace = getattr(main_win, "workspace", None)
         if workspace and rel_path:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/")))
-            if os.path.exists(full_path):
+            full_path = self._safe_workspace_path(p_dir, rel_path)
+            if full_path and os.path.exists(full_path):
                 workspace.editor_tabs.open_file(full_path)
                 workspace.set_active_tab("code")
                 if hasattr(main_win, "segmented_tabs"):
@@ -862,12 +919,12 @@ class ChatSidebarWidget(QWidget):
         workspace = getattr(main_win, "workspace", None)
         if workspace:
             p_dir = workspace.file_explorer.current_project_dir
-            full_path = os.path.abspath(os.path.join(p_dir, rel_path.lstrip("/"))) if rel_path else p_dir
+            full_path = self._safe_workspace_path(p_dir, rel_path) if rel_path else p_dir
             workspace.file_explorer.refresh_tree()
             if hasattr(workspace, 'plan_view'):
                 workspace.plan_view.reload_plan()
 
-            if rel_path and os.path.exists(full_path) and os.path.isfile(full_path):
+            if rel_path and full_path and os.path.exists(full_path) and os.path.isfile(full_path):
                 workspace.editor_tabs.on_disk_file_modified(full_path)
 
             workspace.reload_preview()

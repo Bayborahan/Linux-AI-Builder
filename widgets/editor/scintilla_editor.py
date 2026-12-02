@@ -1,14 +1,200 @@
 import re
-from PyQt6.QtWidgets import QColorDialog
-from PyQt6.QtGui import QFont, QColor
-from PyQt6.QtCore import pyqtSignal, Qt
+import difflib
+from PyQt6.QtWidgets import (
+    QColorDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QToolTip
+)
+from PyQt6.QtGui import QFont, QColor, QCursor
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QPoint
 from PyQt6.Qsci import (
     QsciScintilla, QsciLexerPython, QsciLexerCPP,
     QsciLexerHTML, QsciLexerCSS, QsciLexerJavaScript, QsciLexerJSON, QsciLexerBash,
     QsciLexerSQL, QsciLexerYAML, QsciLexerMarkdown, QsciAPIs
 )
 from core.settings_manager import settings
+from core.i18n import i18n
 from widgets.editor.themes import EDITOR_THEMES, KEYWORDS_SET
+
+COLOR_LITERAL_RE = re.compile(
+    r'(?P<hex>#[0-9a-fA-F]{8}\b|#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{4}\b|#[0-9a-fA-F]{3}\b)'
+    r'|(?P<rgba>rgba\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*([0-9]*\.?[0-9]+%?)\s*\))'
+    r'|(?P<rgb>rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\))'
+    r'|(?P<hsla>hsla\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%\s*,\s*([0-9]*\.?[0-9]+%?)\s*\))'
+    r'|(?P<hsl>hsl\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%\s*\))',
+    re.IGNORECASE,
+)
+
+
+def parse_color_literal(raw_text):
+    """CSS/HTML/JS renk kodunu (HEX/RGB/RGBA/HSL/HSLA) (QColor, format_kind, has_alpha) olarak ayrıştırır."""
+    if not raw_text:
+        return None, None, False
+    m = COLOR_LITERAL_RE.fullmatch(raw_text.strip())
+    if not m:
+        return None, None, False
+
+    if m.group("hex"):
+        h = m.group("hex")
+        if len(h) == 4:  # #RGB
+            r, g, b = int(h[1] * 2, 16), int(h[2] * 2, 16), int(h[3] * 2, 16)
+            return QColor(r, g, b), "hex3", False
+        if len(h) == 5:  # #RGBA
+            r, g, b, a = int(h[1] * 2, 16), int(h[2] * 2, 16), int(h[3] * 2, 16), int(h[4] * 2, 16)
+            return QColor(r, g, b, a), "hex4", True
+        if len(h) == 7:  # #RRGGBB
+            return QColor(h), "hex6", False
+        if len(h) == 9:  # #RRGGBBAA
+            r, g, b, a = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16), int(h[7:9], 16)
+            return QColor(r, g, b, a), "hex8", True
+
+    if m.group("rgba"):
+        r, g, b = min(255, int(m.group(3))), min(255, int(m.group(4))), min(255, int(m.group(5)))
+        a_str = m.group(6)
+        a_f = (float(a_str[:-1]) / 100.0) if a_str.endswith("%") else float(a_str)
+        a = max(0, min(255, int(round(a_f * 255))))
+        return QColor(r, g, b, a), "rgba", True
+
+    if m.group("rgb"):
+        r, g, b = min(255, int(m.group(8))), min(255, int(m.group(9))), min(255, int(m.group(10)))
+        return QColor(r, g, b), "rgb", False
+
+    if m.group("hsla"):
+        h_v, s_v, l_v = int(m.group(12)) % 360, min(100, int(m.group(13))), min(100, int(m.group(14)))
+        a_str = m.group(15)
+        a_f = (float(a_str[:-1]) / 100.0) if a_str.endswith("%") else float(a_str)
+        a = max(0, min(255, int(round(a_f * 255))))
+        c = QColor.fromHsl(h_v, int(round(s_v * 2.55)), int(round(l_v * 2.55)), a)
+        return c, "hsla", True
+
+    if m.group("hsl"):
+        h_v, s_v, l_v = int(m.group(17)) % 360, min(100, int(m.group(18))), min(100, int(m.group(19)))
+        c = QColor.fromHsl(h_v, int(round(s_v * 2.55)), int(round(l_v * 2.55)))
+        return c, "hsl", False
+
+    return None, None, False
+
+
+def format_color_like(qcolor, fmt_kind):
+    """Seçilen QColor değerini orijinal renk formatına geri çevirir."""
+    if not qcolor or not qcolor.isValid():
+        return ""
+    r, g, b, a = qcolor.red(), qcolor.green(), qcolor.blue(), qcolor.alpha()
+    if fmt_kind == "hex8" or fmt_kind == "hex4":
+        return f"#{r:02x}{g:02x}{b:02x}{a:02x}"
+    if fmt_kind == "rgb":
+        return f"rgb({r}, {g}, {b})"
+    if fmt_kind == "rgba":
+        alpha_f = round(a / 255.0, 2)
+        return f"rgba({r}, {g}, {b}, {alpha_f})"
+    if fmt_kind == "hsl":
+        h = max(0, qcolor.hslHue())
+        s = int(round(qcolor.hslSaturation() / 2.55))
+        l = int(round(qcolor.lightness() / 2.55))
+        return f"hsl({h}, {s}%, {l}%)"
+    if fmt_kind == "hsla":
+        h = max(0, qcolor.hslHue())
+        s = int(round(qcolor.hslSaturation() / 2.55))
+        l = int(round(qcolor.lightness() / 2.55))
+        alpha_f = round(a / 255.0, 2)
+        return f"hsla({h}, {s}%, {l}%, {alpha_f})"
+    return qcolor.name()
+
+
+def find_color_literal_at_col(line_text, col):
+    """Satırdaki belirli sütun konumundaki renk kodunu döndürür: (start, end, raw_text, QColor, fmt, has_alpha)."""
+    if not line_text or col < 0:
+        return None
+    for m in COLOR_LITERAL_RE.finditer(line_text):
+        if m.start() <= col <= m.end():
+            raw = m.group(0)
+            qcol, fmt, has_alpha = parse_color_literal(raw)
+            if qcol and qcol.isValid():
+                return (m.start(), m.end(), raw, qcol, fmt, has_alpha)
+    return None
+
+
+def compute_intraline_diff_ranges(orig_code, new_code):
+    """
+    Değiştirilen satır çiftleri içinde tam değişen karakter aralıklarını çıkarır.
+    Döndürür: (left_ranges, right_ranges) — her biri [(line_idx, start_char, end_char), ...]
+    """
+    orig_lines = (orig_code or "").replace("\r\n", "\n").splitlines()
+    new_lines = (new_code or "").replace("\r\n", "\n").splitlines()
+    sm = difflib.SequenceMatcher(None, orig_lines, new_lines)
+    left_ranges = []
+    right_ranges = []
+
+    for tag, alo, ahi, blo, bhi in sm.get_opcodes():
+        if tag == "replace":
+            pair_count = min(ahi - alo, bhi - blo)
+            for k in range(pair_count):
+                l_idx = alo + k
+                r_idx = blo + k
+                a_line = orig_lines[l_idx]
+                b_line = new_lines[r_idx]
+                c_sm = difflib.SequenceMatcher(None, a_line, b_line)
+                for c_tag, ca1, ca2, cb1, cb2 in c_sm.get_opcodes():
+                    if c_tag in ("replace", "delete") and ca2 > ca1:
+                        left_ranges.append((l_idx, ca1, ca2))
+                    if c_tag in ("replace", "insert") and cb2 > cb1:
+                        right_ranges.append((r_idx, cb1, cb2))
+    return left_ranges, right_ranges
+
+
+class ColorHoverPopup(QFrame):
+    """Fare renk kodunun üzerine geldiğinde açılan şık önizleme ve tek tıkla renk seçici balonu."""
+    pick_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setObjectName("colorHoverPopup")
+        self.setStyleSheet("""
+            QFrame#colorHoverPopup {
+                background: #18181b;
+                border: 1px solid #3f3f46;
+                border-radius: 7px;
+            }
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(6)
+
+        self.swatch_btn = QPushButton()
+        self.swatch_btn.setFixedSize(18, 18)
+        self.swatch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.swatch_btn.clicked.connect(self.pick_requested.emit)
+        layout.addWidget(self.swatch_btn)
+
+        self.lbl_code = QLabel()
+        self.lbl_code.setStyleSheet("color: #f1f5f9; font-family: monospace; font-size: 11px; font-weight: bold; border: none; background: transparent;")
+        layout.addWidget(self.lbl_code)
+
+        self.btn_pick = QPushButton(i18n.t("color_picker_change"))
+        self.btn_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pick.setStyleSheet("""
+            QPushButton {
+                background: #2563eb; color: #ffffff; border: none;
+                border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: bold;
+            }
+            QPushButton:hover { background: #1d4ed8; }
+        """)
+        self.btn_pick.clicked.connect(self.pick_requested.emit)
+        layout.addWidget(self.btn_pick)
+
+    def show_color(self, qcolor, raw_text, global_pos):
+        r, g, b, a = qcolor.red(), qcolor.green(), qcolor.blue(), qcolor.alpha()
+        self.swatch_btn.setStyleSheet(
+            f"background: rgba({r}, {g}, {b}, {a}); border: 1px solid #cbd5e1; border-radius: 4px;"
+        )
+        self.lbl_code.setText(raw_text)
+        self.btn_pick.setText(i18n.t("color_picker_change"))
+        self.adjustSize()
+        self.move(global_pos.x() + 8, max(8, global_pos.y() - self.height() - 10))
+        self.show()
+
 
 class QScintillaEditor(QsciScintilla):
     color_picked_signal = pyqtSignal()
@@ -18,6 +204,9 @@ class QScintillaEditor(QsciScintilla):
     goto_line_requested = pyqtSignal()
 
     WORD_HIGHLIGHT_INDICATOR = 8
+    DIFF_ADD_WORD_INDICATOR = 9
+    DIFF_DEL_WORD_INDICATOR = 10
+    DIAGNOSTIC_INDICATOR = 11
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -85,6 +274,38 @@ class QScintillaEditor(QsciScintilla):
         self.setIndicatorOutlineColor(QColor(56, 189, 248, 180), self.WORD_HIGHLIGHT_INDICATOR)
         self.SendScintilla(QsciScintilla.SCI_INDICSETUNDER, self.WORD_HIGHLIGHT_INDICATOR, True)
 
+        # Satır İçi Kelime Bazlı Diff İndikatörleri (Indicator 9: Yeşil, Indicator 10: Kırmızı)
+        self.indicatorDefine(QsciScintilla.IndicatorStyle.StraightBoxIndicator, self.DIFF_ADD_WORD_INDICATOR)
+        self.setIndicatorForegroundColor(QColor(16, 185, 129, 130), self.DIFF_ADD_WORD_INDICATOR)
+        self.setIndicatorOutlineColor(QColor(52, 211, 153, 190), self.DIFF_ADD_WORD_INDICATOR)
+        self.SendScintilla(QsciScintilla.SCI_INDICSETUNDER, self.DIFF_ADD_WORD_INDICATOR, True)
+
+        self.indicatorDefine(QsciScintilla.IndicatorStyle.StraightBoxIndicator, self.DIFF_DEL_WORD_INDICATOR)
+        self.setIndicatorForegroundColor(QColor(239, 68, 68, 135), self.DIFF_DEL_WORD_INDICATOR)
+        self.setIndicatorOutlineColor(QColor(248, 113, 113, 195), self.DIFF_DEL_WORD_INDICATOR)
+        self.SendScintilla(QsciScintilla.SCI_INDICSETUNDER, self.DIFF_DEL_WORD_INDICATOR, True)
+
+        # Teşhis (Sentaks Hatası) Dalgalı Kırmızı Alt Çizgi (Indicator 11)
+        self.indicatorDefine(QsciScintilla.IndicatorStyle.SquiggleIndicator, self.DIAGNOSTIC_INDICATOR)
+        self.setIndicatorForegroundColor(QColor("#ef4444"), self.DIAGNOSTIC_INDICATOR)
+
+        # Hover Renk Önizleme Balonu & Teşhis Haritası
+        self._diagnostic_messages = {}  # line_0based -> list[str]
+        self._hovered_color_ctx = None  # (line, start, end, raw, qcol, fmt, has_alpha)
+        self._hover_mouse_pos = None
+        self._color_popup = ColorHoverPopup(self)
+        self._color_popup.pick_requested.connect(self._open_hovered_color_picker)
+
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(200)
+        self._hover_timer.timeout.connect(self._on_hover_timeout)
+
+        self._popup_hide_timer = QTimer(self)
+        self._popup_hide_timer.setSingleShot(True)
+        self._popup_hide_timer.setInterval(260)
+        self._popup_hide_timer.timeout.connect(self._hide_color_popup_if_outside)
+
         self.setFolding(QsciScintilla.FoldStyle.BoxedTreeFoldStyle)
         self.setMouseTracking(True)
         self.cursorPositionChanged.connect(self._on_pos_changed)
@@ -107,6 +328,59 @@ class QScintillaEditor(QsciScintilla):
     def clear_diff_markers(self):
         for m in (1, 2, 3, 4):
             self.markerDeleteAll(m)
+        self.clear_word_diff_indicators()
+
+    def clear_word_diff_indicators(self):
+        total_bytes = self.length()
+        if total_bytes <= 0:
+            return
+        for ind in (self.DIFF_ADD_WORD_INDICATOR, self.DIFF_DEL_WORD_INDICATOR):
+            self.SendScintilla(QsciScintilla.SCI_SETINDICATORCURRENT, ind)
+            self.SendScintilla(QsciScintilla.SCI_INDICATORCLEARRANGE, 0, total_bytes)
+
+    def highlight_word_diff_ranges(self, ranges, is_added=True):
+        """[(line_idx, start_char, end_char), ...] aralıklarını parlak kelime-diff vurgusuyla işaretler."""
+        ind = self.DIFF_ADD_WORD_INDICATOR if is_added else self.DIFF_DEL_WORD_INDICATOR
+        self.SendScintilla(QsciScintilla.SCI_SETINDICATORCURRENT, ind)
+        total_lines = self.lines()
+        for line_idx, start_c, end_c in ranges:
+            if line_idx < 0 or line_idx >= total_lines or end_c <= start_c:
+                continue
+            line_text = self.text(line_idx)
+            line_pos = self.SendScintilla(QsciScintilla.SCI_POSITIONFROMLINE, line_idx)
+            start_byte = line_pos + len(line_text[:start_c].encode("utf-8"))
+            len_byte = len(line_text[start_c:end_c].encode("utf-8"))
+            if len_byte > 0:
+                self.SendScintilla(QsciScintilla.SCI_INDICATORFILLRANGE, start_byte, len_byte)
+
+    def clear_diagnostics(self):
+        self._diagnostic_messages.clear()
+        total_bytes = self.length()
+        if total_bytes > 0:
+            self.SendScintilla(QsciScintilla.SCI_SETINDICATORCURRENT, self.DIAGNOSTIC_INDICATOR)
+            self.SendScintilla(QsciScintilla.SCI_INDICATORCLEARRANGE, 0, total_bytes)
+
+    def set_diagnostics(self, issues):
+        """Sentaks/teşhis hatalarını ilgili satırlarda kırmızı dalgalı alt çizgi olarak gösterir."""
+        self.clear_diagnostics()
+        if not issues:
+            return
+        total_lines = self.lines()
+        self.SendScintilla(QsciScintilla.SCI_SETINDICATORCURRENT, self.DIAGNOSTIC_INDICATOR)
+        for iss in issues:
+            line_1based = int(iss.get("line", 1) or 1)
+            line_idx = max(0, min(line_1based - 1, max(0, total_lines - 1)))
+            msg = str(iss.get("message", "")).strip()
+            if msg:
+                self._diagnostic_messages.setdefault(line_idx, []).append(msg)
+            if line_idx < total_lines:
+                raw_line = self.text(line_idx).rstrip("\r\n")
+                stripped = raw_line.lstrip(" \t")
+                lead_chars = len(raw_line) - len(stripped)
+                line_pos = self.SendScintilla(QsciScintilla.SCI_POSITIONFROMLINE, line_idx)
+                start_byte = line_pos + len(raw_line[:lead_chars].encode("utf-8"))
+                span_bytes = len(stripped.encode("utf-8")) or max(1, len(raw_line.encode("utf-8")))
+                self.SendScintilla(QsciScintilla.SCI_INDICATORFILLRANGE, start_byte, span_bytes)
 
     def mark_line_added(self, line_idx):
         if line_idx >= 0:
@@ -192,27 +466,209 @@ class QScintillaEditor(QsciScintilla):
                 self.insertAt(f"{prefix} ", l, indent)
         self.endUndoAction()
 
+    def _apply_picked_color(self, line, start_col, end_col, old_qcol, fmt_kind, has_alpha):
+        opts = QColorDialog.ColorDialogOption.ShowAlphaChannel if has_alpha else QColorDialog.ColorDialogOption(0)
+        chosen = QColorDialog.getColor(old_qcol, self, i18n.t("color_picker_title"), opts)
+        if chosen.isValid():
+            new_str = format_color_like(chosen, fmt_kind)
+            if new_str:
+                self.setSelection(line, start_col, line, end_col)
+                self.replaceSelectedText(new_str)
+                self.color_picked_signal.emit()
+
+    def _open_hovered_color_picker(self):
+        ctx = self._hovered_color_ctx
+        self._color_popup.hide()
+        if not ctx or self.isReadOnly():
+            return
+        line, start_c, end_c, _raw, qcol, fmt, has_alpha = ctx
+        self._apply_picked_color(line, start_c, end_c, qcol, fmt, has_alpha)
+
+    def _hide_color_popup_if_outside(self):
+        if not self._color_popup.isVisible():
+            return
+        gpos = QCursor.pos()
+        if not self._color_popup.geometry().adjusted(-6, -6, 6, 14).contains(gpos):
+            self._color_popup.hide()
+
+    def _on_hover_timeout(self):
+        if self.is_streaming_mode or not self._hover_mouse_pos:
+            return
+        pos = self._hover_mouse_pos
+        line, col = self.lineIndexFromPoint(pos)
+        if line < 0:
+            self._color_popup.hide()
+            return
+
+        # 1. Hatalı satır ise teşhis ipucunu (tooltip) göster
+        if line in self._diagnostic_messages:
+            msgs = "\n".join(f"• {m}" for m in self._diagnostic_messages[line][:4])
+            QToolTip.showText(self.mapToGlobal(pos), msgs, self)
+
+        # 2. Renk kodu üzerindeyse canlı önizleme & seçici balonunu göster
+        line_text = self.text(line)
+        hit = find_color_literal_at_col(line_text, col)
+        if hit:
+            start_c, end_c, raw, qcol, fmt, has_alpha = hit
+            self._hovered_color_ctx = (line, start_c, end_c, raw, qcol, fmt, has_alpha)
+            self._color_popup.show_color(qcol, raw, self.mapToGlobal(pos))
+        else:
+            self._popup_hide_timer.start()
+
+    def mouseMoveEvent(self, event):
+        if not self.is_streaming_mode:
+            self._hover_mouse_pos = event.pos()
+            self._hover_timer.start()
+            if self._color_popup.isVisible():
+                line, col = self.lineIndexFromPoint(event.pos())
+                if line < 0 or not find_color_literal_at_col(self.text(line), col):
+                    self._popup_hide_timer.start()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_timer.stop()
+        self._popup_hide_timer.start()
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        self._color_popup.hide()
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event):
-        # Ctrl + Tık ile #RRGGBB Hex renk kodlarını canlı seçiciyle değiştir
+        self._color_popup.hide()
+        # Ctrl + Tık ile HEX / RGB / RGBA / HSL renk kodlarını canlı seçiciyle değiştir
         if event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
             line, col = self.lineIndexFromPoint(event.pos())
-            if line >= 0:
-                line_text = self.text(line)
-                for m in re.finditer(r'#[0-9a-fA-F]{3,6}\b', line_text):
-                    if m.start() <= col <= m.end():
-                        old_hex = m.group(0)
-                        chosen = QColorDialog.getColor(QColor(old_hex), self, "Renk Seçici")
-                        if chosen.isValid():
-                            new_hex = chosen.name()
-                            self.setSelection(line, m.start(), line, m.end())
-                            self.replaceSelectedText(new_hex)
-                            self.color_picked_signal.emit()
-                        return
+            if line >= 0 and not self.isReadOnly():
+                hit = find_color_literal_at_col(self.text(line), col)
+                if hit:
+                    start_c, end_c, _raw, qcol, fmt, has_alpha = hit
+                    self._apply_picked_color(line, start_c, end_c, qcol, fmt, has_alpha)
+                    return
         super().mousePressEvent(event)
+
+    def _select_next_occurrence(self):
+        """Ctrl+D: İmleçteki kelimeyi seçer; zaten seçiliyse bir sonraki eşleşmeyi çoklu imlece ekler."""
+        if not self.hasSelectedText():
+            line, col = self.getCursorPosition()
+            word = self.wordAtLineIndex(line, col).strip()
+            if not word:
+                return
+            line_text = self.text(line)
+            for m in re.finditer(rf'\b{re.escape(word)}\b', line_text):
+                if m.start() <= col <= m.end():
+                    self.setSelection(line, m.start(), line, m.end())
+                    return
+            return
+
+        sel_text = self.selectedText()
+        if not sel_text or "\n" in sel_text:
+            return
+
+        full_text = self.text()
+        full_bytes = full_text.encode("utf-8")
+        sel_bytes = sel_text.encode("utf-8")
+        n_sels = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONS)
+        existing = set()
+        last_end = 0
+        for s_idx in range(n_sels):
+            a = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONNSTART, s_idx)
+            b = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONNEND, s_idx)
+            existing.add((a, b))
+            if b > last_end:
+                last_end = b
+
+        next_pos = full_bytes.find(sel_bytes, last_end)
+        if next_pos == -1:
+            next_pos = full_bytes.find(sel_bytes, 0)
+        if next_pos != -1 and (next_pos, next_pos + len(sel_bytes)) not in existing:
+            self.SendScintilla(QsciScintilla.SCI_ADDSELECTION, next_pos + len(sel_bytes), next_pos)
+
+    def _move_selected_lines(self, direction):
+        """Alt+Yukarı / Alt+Aşağı: Aktif satırı veya seçili bloğu bir satır yukarı/aşağı taşır."""
+        if self.isReadOnly():
+            return
+        total = self.lines()
+        if total < 2:
+            return
+        if self.hasSelectedText():
+            l_from, _, l_to, c_to = self.getSelection()
+            if c_to == 0 and l_to > l_from:
+                l_to -= 1
+        else:
+            l_from, _ = self.getCursorPosition()
+            l_to = l_from
+
+        if direction < 0 and l_from == 0:
+            return
+        if direction > 0 and l_to >= total - 1:
+            return
+
+        lines_list = self.text().replace("\r\n", "\n").split("\n")
+        if direction < 0:
+            swap_line = lines_list[l_from - 1]
+            block = lines_list[l_from:l_to + 1]
+            lines_list[l_from - 1:l_to + 1] = block + [swap_line]
+            new_from, new_to = l_from - 1, l_to - 1
+        else:
+            swap_line = lines_list[l_to + 1]
+            block = lines_list[l_from:l_to + 1]
+            lines_list[l_from:l_to + 2] = [swap_line] + block
+            new_from, new_to = l_from + 1, l_to + 1
+
+        self.beginUndoAction()
+        self.selectAll()
+        self.replaceSelectedText("\n".join(lines_list))
+        self.setSelection(new_from, 0, new_to, len(lines_list[new_to]))
+        self.endUndoAction()
+
+    def _duplicate_selected_lines(self):
+        """Ctrl+Shift+D: Aktif satırı veya seçili bloğu hemen altına çoğaltır."""
+        if self.isReadOnly():
+            return
+        if self.hasSelectedText():
+            l_from, _, l_to, c_to = self.getSelection()
+            if c_to == 0 and l_to > l_from:
+                l_to -= 1
+        else:
+            l_from, _ = self.getCursorPosition()
+            l_to = l_from
+
+        lines_list = self.text().replace("\r\n", "\n").split("\n")
+        block = lines_list[l_from:l_to + 1]
+        lines_list[l_to + 1:l_to + 1] = block
+        new_from = l_to + 1
+        new_to = new_from + len(block) - 1
+
+        self.beginUndoAction()
+        self.selectAll()
+        self.replaceSelectedText("\n".join(lines_list))
+        self.setSelection(new_from, 0, new_to, len(lines_list[new_to]))
+        self.endUndoAction()
 
     def keyPressEvent(self, event):
         mods = event.modifiers()
         key = event.key()
+
+        if key == Qt.Key.Key_D and (mods & Qt.KeyboardModifier.ControlModifier) and (mods & Qt.KeyboardModifier.ShiftModifier):
+            self._duplicate_selected_lines()
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_D and (mods & Qt.KeyboardModifier.ControlModifier):
+            self._select_next_occurrence()
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Up and (mods & Qt.KeyboardModifier.AltModifier):
+            self._move_selected_lines(-1)
+            event.accept()
+            return
+
+        if key == Qt.Key.Key_Down and (mods & Qt.KeyboardModifier.AltModifier):
+            self._move_selected_lines(1)
+            event.accept()
+            return
 
         if key == Qt.Key.Key_K and (mods & Qt.KeyboardModifier.ControlModifier):
             self.inline_ai_requested.emit()

@@ -109,6 +109,8 @@ DEFAULT_SETTINGS = {
         "llamacpp": "http://localhost:8080/v1"
     },
     "selected_model": "",
+    "api_key": "",
+    "use_server_defaults": True,
     "temperature": 0.6,
     "top_p": 0.95,
     "max_tokens": 16384,
@@ -133,25 +135,30 @@ DEFAULT_SETTINGS = {
 class ModelScannerWorker(QThread):
     scan_complete = pyqtSignal(str, list, bool)
 
-    def __init__(self, provider, endpoint):
+    def __init__(self, provider, endpoint, api_key=""):
         super().__init__()
         self.provider = provider
         self.endpoint = endpoint.rstrip("/")
+        self.api_key = (api_key or "").strip()
 
     def run(self):
         models = []
         is_online = False
+        headers = {}
+        key = self.api_key or settings.get_api_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         try:
             if self.provider == "ollama":
                 url = f"{self.endpoint}/api/tags"
-                r = requests.get(url, timeout=2.5)
+                r = requests.get(url, headers=headers, timeout=2.5)
                 if r.status_code == 200:
                     data = r.json()
                     models = [m.get("name") for m in data.get("models", []) if "name" in m]
                     is_online = True
             else:
                 url = self.endpoint if self.endpoint.endswith("/models") else f"{self.endpoint}/models"
-                r = requests.get(url, timeout=2.5)
+                r = requests.get(url, headers=headers, timeout=2.5)
                 if r.status_code == 200:
                     data = r.json()
                     if "data" in data and isinstance(data["data"], list):
@@ -217,6 +224,9 @@ class SettingsManager(QObject):
     def get_active_model(self):
         return self.get("selected_model", "")
 
+    def get_api_key(self):
+        return str(self.get("api_key", "") or "").strip()
+
     def load_system_prompt(self):
         for sp_path in (USER_SYSTEM_PROMPT_PATH, SYSTEM_PROMPT_PATH):
             if os.path.exists(sp_path):
@@ -246,9 +256,14 @@ class SettingsManager(QObject):
         lang_name = "Turkish (Türkçe)" if lang_code == "tr" else "English"
         ws_dir = os.path.abspath(active_workspace) if active_workspace else os.path.abspath(self.get('default_workspace', '.'))
 
-        runtime_directive = f"""
-{MANDATORY_TOOL_PROTOCOL}
+        # Yerel LLM'lerde gereksiz token tekrarını önle: temel prompt zaten 5 fazlı protokolü içeriyorsa ikinci kez ekleme
+        has_protocol = (
+            "MANDATORY 5-PHASE AUTONOMOUS ENGINEERING WORKFLOW" in base_prompt
+            or "AUTONOMOUS SOFTWARE AGENT & NATIVE TOOL PROTOCOL" in base_prompt
+        )
+        protocol_block = "" if has_protocol else f"\n{MANDATORY_TOOL_PROTOCOL}\n"
 
+        runtime_directive = f"""{protocol_block}
 ### DYNAMIC RUNTIME CONTEXT & ENVIRONMENT DIRECTIVES ###
 - Current UI Interface Language: {lang_name}
 - Active Working Directory: {ws_dir}
