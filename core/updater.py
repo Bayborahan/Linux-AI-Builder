@@ -20,17 +20,115 @@ def _get_base_dir():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def get_current_version():
-    ver_path = os.path.join(_get_base_dir(), "VERSION")
-    if os.path.exists(ver_path):
+def _normalize_version_str(raw):
+    """Paket sürümünü (örn. 'v1.0.2', '1:1.0.2-1ubuntu1') temiz '1.0.2' biçimine çevirir."""
+    txt = str(raw or "").strip().lstrip("vV")
+    if ":" in txt:
+        txt = txt.split(":", 1)[1]
+    if "-" in txt:
+        txt = txt.split("-", 1)[0]
+    m = re.match(r'^(\d+(?:\.\d+){1,3})', txt)
+    return m.group(1) if m else ""
+
+
+def _get_installed_package_version():
+    """Sistemde kurulu .deb veya .rpm paketinin gerçek sürüm numarasını okur."""
+    if shutil.which("dpkg-query"):
         try:
-            with open(ver_path, "r", encoding="utf-8") as f:
-                v = f.read().strip().lstrip("vV")
+            r = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Status}\t${Version}\n", "linux-ai-builder"],
+                capture_output=True, text=True, timeout=2
+            )
+            if r.returncode == 0 and "install ok installed" in r.stdout:
+                parts = r.stdout.strip().split("\t")
+                if len(parts) >= 2:
+                    v = _normalize_version_str(parts[1])
+                    if v:
+                        return v
+        except Exception:
+            pass
+
+    if shutil.which("rpm"):
+        try:
+            r = subprocess.run(
+                ["rpm", "-q", "--qf", "%{VERSION}", "linux-ai-builder"],
+                capture_output=True, text=True, timeout=2
+            )
+            if r.returncode == 0:
+                v = _normalize_version_str(r.stdout)
                 if v:
                     return v
         except Exception:
             pass
-    return "1.1.0"
+
+    return ""
+
+
+def _read_version_file():
+    ver_path = os.path.join(_get_base_dir(), "VERSION")
+    if os.path.exists(ver_path):
+        try:
+            with open(ver_path, "r", encoding="utf-8") as f:
+                v = _normalize_version_str(f.read())
+                if v:
+                    return v
+        except Exception:
+            pass
+    return ""
+
+
+def _get_git_tag_version():
+    base_dir = _get_base_dir()
+    if not os.path.exists(os.path.join(base_dir, ".git")) or not shutil.which("git"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["git", "describe", "--tags", "--abbrev=0"],
+            cwd=base_dir, capture_output=True, text=True, timeout=2
+        )
+        if r.returncode == 0:
+            v = _normalize_version_str(r.stdout)
+            if v:
+                return v
+    except Exception:
+        pass
+    return ""
+
+
+def get_current_version():
+    """
+    Sabit sürüm yerine çalışan kurulumun gerçek sürümünü dinamik olarak algılar:
+    - Sistem paketi (.deb / .rpm): doğrudan dpkg/rpm veritabanından okur
+    - Taşınabilir .tar.gz: paketin içine CI tarafından basılan VERSION dosyasından okur
+    - Kaynak koddan çalışma (./run.sh): kurulu paket sürümü -> Git etiketi -> VERSION dosyası
+    """
+    is_frozen = getattr(sys, "frozen", False)
+    exe_path = os.path.realpath(sys.executable) if sys.executable else ""
+
+    if is_frozen:
+        if exe_path.startswith(("/opt/linux-ai-builder", "/usr/")):
+            pkg_ver = _get_installed_package_version()
+            if pkg_ver:
+                return pkg_ver
+        file_ver = _read_version_file()
+        if file_ver:
+            return file_ver
+        pkg_ver = _get_installed_package_version()
+        if pkg_ver:
+            return pkg_ver
+        return "0.0.0"
+
+    # Kaynak koddan çalıştırma (./run.sh)
+    pkg_ver = _get_installed_package_version()
+    if pkg_ver:
+        return pkg_ver
+    git_ver = _get_git_tag_version()
+    if git_ver:
+        return git_ver
+    file_ver = _read_version_file()
+    if file_ver:
+        return file_ver
+    return "0.0.0"
 
 
 def parse_version(ver_str):

@@ -16,7 +16,12 @@ from core.native_preview import (
     build_gui_launch_env,
 )
 from core.tools import ToolRegistry
-from core.updater import compute_file_sha256, parse_sha256sums_text
+from core.updater import (
+    compute_file_sha256,
+    parse_sha256sums_text,
+    _normalize_version_str,
+    get_current_version,
+)
 from widgets.editor.scintilla_editor import (
     parse_color_literal,
     format_color_like,
@@ -321,6 +326,19 @@ class TestCodeParserAndUpdater(unittest.TestCase):
             self.assertIsNone(parse_sha256sums_text(sums_txt, "other.deb"))
         finally:
             os.unlink(fpath)
+
+    def test_dynamic_package_version_detection(self):
+        self.assertEqual(_normalize_version_str("v1.0.2"), "1.0.2")
+        self.assertEqual(_normalize_version_str("1:1.0.3-1ubuntu1"), "1.0.3")
+        self.assertEqual(_normalize_version_str("1.2.4-1.x86_64"), "1.2.4")
+
+        with patch("core.updater._get_installed_package_version", return_value="1.0.2"):
+            with patch("core.updater._read_version_file", return_value="9.9.9"):
+                self.assertEqual(get_current_version(), "1.0.2")
+
+        with patch("core.updater._get_installed_package_version", return_value=""):
+            with patch("core.updater._get_git_tag_version", return_value="1.0.5"):
+                self.assertEqual(get_current_version(), "1.0.5")
 
 
 class TestEditorAndUIHelpers(unittest.TestCase):

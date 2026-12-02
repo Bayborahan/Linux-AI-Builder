@@ -21,9 +21,12 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RAW_VER="${GITHUB_REF_NAME#v}"
+          elif [ -f VERSION ] && [ -s VERSION ]; then
+            RAW_VER="$(cat VERSION | tr -d '[:space:]')"
           else
-            RAW_VER="1.0.0"
+            RAW_VER="$(git describe --tags --abbrev=0 2>/dev/null || echo 1.0.0)"
           fi
+          RAW_VER="${RAW_VER#v}"
           CLEAN_VER=$(echo "$RAW_VER" | sed 's/[^0-9.]//g')
           [ -z "$CLEAN_VER" ] && CLEAN_VER="1.0.0"
           echo "app_version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"

@@ -934,6 +934,8 @@ class FlyoutMenu(QWidget):
         self.btn_check_update.setEnabled(True)
         self._latest_update_info = info
         silent = getattr(self, "_silent_update_check", False)
+        if info.get("current_version"):
+            self.lbl_upd_cur_ver.setText(f"v{info['current_version']}")
 
         if not info.get("ok"):
             if not silent:
