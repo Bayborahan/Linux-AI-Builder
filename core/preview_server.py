@@ -165,8 +165,13 @@ class LivePreviewServer:
     def start_server(self, project_dir, mode="static"):
         target_dir = os.path.abspath(project_dir)
 
-        if self.is_running and self.project_dir == target_dir and self.current_mode == mode:
-            return f"http://127.0.0.1:{self.port}"
+        if self.is_running and self.current_mode == mode:
+            if self.project_dir == target_dir:
+                return f"http://127.0.0.1:{self.port}"
+            # Statik HTTP modunda soketi kapatıp açmadan hedef dizini anında değiştir (sıfır kesinti / yarış koşulu yok)
+            if mode == "static" and self.httpd is not None:
+                self.project_dir = target_dir
+                return f"http://127.0.0.1:{self.port}"
 
         self.stop_server()
         self.project_dir = target_dir
@@ -196,7 +201,8 @@ class LivePreviewServer:
                 super().__init__(*args, directory=server_instance.project_dir, **kwargs)
 
             def do_GET(self):
-                if self.path == "/__preview__.html":
+                clean_path = self.path.split("?", 1)[0]
+                if clean_path == "/__preview__.html":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
@@ -204,7 +210,11 @@ class LivePreviewServer:
                 else:
                     super().do_GET()
 
-        self.httpd = ThreadingHTTPServer(('127.0.0.1', self.port), BoundHandler)
+        try:
+            self.httpd = ThreadingHTTPServer(('127.0.0.1', self.port), BoundHandler)
+        except OSError:
+            self.port = self._find_free_port()
+            self.httpd = ThreadingHTTPServer(('127.0.0.1', self.port), BoundHandler)
         t = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         t.start()
         self.is_running = True

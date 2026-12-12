@@ -244,6 +244,50 @@ class TestSmartBundler(unittest.TestCase):
         self.assertNotIn("env.d.ts", bundled)
         self.assertNotIn("esm.sh/@/util", bundled)
 
+    def test_vanilla_entry_html_and_importmap_three_not_misclassified(self):
+        # Subfolder HTML detection
+        os.makedirs(os.path.join(self.ws, "public"), exist_ok=True)
+        with open(os.path.join(self.ws, "public", "index.html"), "w", encoding="utf-8") as f:
+            f.write("<html><body>Subfolder</body></html>")
+        self.assertEqual(PreviewBundler.find_vanilla_entry_html(self.ws), "public/index.html")
+
+        # Vanilla HTML with importmap + Three.js must remain 'vanilla' (not overwritten as React)
+        with open(os.path.join(self.ws, "index.html"), "w", encoding="utf-8") as f:
+            f.write('<html><head><script type="importmap">{"imports":{"three":"https://esm.sh/three"}}</script></head><body><canvas id="c"></canvas><script type="module" src="main.js"></script></body></html>')
+        with open(os.path.join(self.ws, "main.js"), "w", encoding="utf-8") as f:
+            f.write("import * as THREE from 'three';\nconsole.log(THREE);\n")
+        self.assertEqual(PreviewBundler.detect_project_type(self.ws), "vanilla")
+        self.assertEqual(PreviewBundler.find_vanilla_entry_html(self.ws), "index.html")
+
+    def test_preview_server_switches_static_project_dir_cleanly(self):
+        import http.client
+        from core.preview_server import LivePreviewServer
+
+        srv = LivePreviewServer()
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            with open(os.path.join(d1, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<h1>Project One</h1>")
+            with open(os.path.join(d2, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<h1>Project Two</h1>")
+            try:
+                srv.start_server(d1, mode="static")
+                c1 = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=3)
+                c1.request("GET", "/index.html")
+                r1 = c1.getresponse()
+                self.assertEqual(r1.status, 200)
+                self.assertIn("Project One", r1.read().decode("utf-8"))
+                c1.close()
+
+                srv.start_server(d2, mode="static")
+                c2 = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=3)
+                c2.request("GET", "/index.html")
+                r2 = c2.getresponse()
+                self.assertEqual(r2.status, 200)
+                self.assertIn("Project Two", r2.read().decode("utf-8"))
+                c2.close()
+            finally:
+                srv.stop_server()
+
 
 class TestThinkTagStreamParser(unittest.TestCase):
     def test_split_tags_across_chunks(self):

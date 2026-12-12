@@ -198,6 +198,22 @@ class PreviewBundler:
         return aliases
 
     @staticmethod
+    def find_vanilla_entry_html(project_dir):
+        """Vanilla web projesindeki gerçek HTML giriş dosyasının göreli yolunu döndürür (örn. 'index.html' veya 'public/index.html')."""
+        if not project_dir or not os.path.isdir(project_dir):
+            return "index.html"
+        for preferred in ("index.html", "index.htm", "public/index.html", "src/index.html"):
+            cand = os.path.join(project_dir, preferred)
+            if os.path.isfile(cand):
+                return preferred
+        for root, dirs, f_names in os.walk(project_dir):
+            dirs[:] = sorted(d for d in dirs if d not in PreviewBundler._IGNORED_DIRS)
+            for f in sorted(f_names):
+                if f.lower().endswith((".html", ".htm")):
+                    return os.path.relpath(os.path.join(root, f), project_dir).replace("\\", "/")
+        return "index.html"
+
+    @staticmethod
     def detect_project_type(project_dir):
         if not os.path.exists(project_dir):
             return "empty"
@@ -218,12 +234,25 @@ class PreviewBundler:
         if any(f.endswith((".tsx", ".jsx")) for f in files):
             return "react"
 
+        # Kök index.html kendi importmap'ine sahipse veya saf HTML+JS (TS/JSX yok) ise Three.js içerse dahi vanilla olarak bırak
+        root_index = os.path.join(project_dir, "index.html")
+        has_root_importmap = False
+        if os.path.isfile(root_index):
+            try:
+                idx_txt, idx_bin = PreviewBundler._read_source_text(root_index)
+                if not idx_bin and idx_txt and 'type="importmap"' in idx_txt.lower().replace("'", '"'):
+                    has_root_importmap = True
+            except Exception:
+                pass
+
         for full_p in js_ts_paths:
             try:
                 c, is_bin = PreviewBundler._read_source_text(full_p)
                 if not is_bin and c:
                     head = c[:1500]
-                    if "from 'react'" in head or 'from "react"' in head or "from 'three'" in head or 'from "three"' in head:
+                    if "from 'react'" in head or 'from "react"' in head:
+                        return "react"
+                    if not has_root_importmap and ("from 'three'" in head or 'from "three"' in head):
                         return "react"
             except Exception:
                 pass

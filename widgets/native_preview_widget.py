@@ -174,9 +174,10 @@ class NativePreviewWidget(QWidget):
 
         self.canvas_host = QWidget()
         self.canvas_host.setStyleSheet("background-color: #09090b;")
-        plat = (QGuiApplication.platformName() or "").lower()
-        if plat == "xcb":
-            self.canvas_host.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self._canvas_layout = QVBoxLayout(self.canvas_host)
+        self._canvas_layout.setContentsMargins(0, 0, 0, 0)
+        self._canvas_layout.setSpacing(0)
+        self._xephyr_embed_widget = None
         self.surface_stack.addWidget(self.canvas_host)
 
         self.stream_label = QLabel()
@@ -287,7 +288,16 @@ class NativePreviewWidget(QWidget):
         if backend == "embedded_xephyr":
             display_str = find_free_x_display()
             self.surface_stack.setCurrentWidget(self.canvas_host)
-            win_id = str(int(self.canvas_host.winId()))
+            # Yalnızca Xephyr gerçekten başlatılırken geçici native gömme yüzeyi oluştur
+            # (WebEngine ile aynı QStackedWidget içinde duran sabit WA_NativeWindow X11'de boş ekrana yol açabilir)
+            self._destroy_embed_surface()
+            embed_w = QWidget(self.canvas_host)
+            embed_w.setStyleSheet("background-color: #09090b;")
+            embed_w.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+            self._canvas_layout.addWidget(embed_w)
+            embed_w.show()
+            self._xephyr_embed_widget = embed_w
+            win_id = str(int(embed_w.winId()))
             xephyr_bin = shutil.which("Xephyr")
             self._display_proc = subprocess.Popen(
                 [
@@ -485,6 +495,16 @@ class NativePreviewWidget(QWidget):
             return pix.save(save_path, "PNG")
         return False
 
+    def _destroy_embed_surface(self):
+        if getattr(self, "_xephyr_embed_widget", None) is not None:
+            try:
+                self._canvas_layout.removeWidget(self._xephyr_embed_widget)
+                self._xephyr_embed_widget.hide()
+                self._xephyr_embed_widget.deleteLater()
+            except Exception:
+                pass
+            self._xephyr_embed_widget = None
+
     def stop_preview(self):
         self._run_counter += 1
         self._stop_log_ev.set()
@@ -503,6 +523,7 @@ class NativePreviewWidget(QWidget):
         terminate_process_group(self._display_proc)
         self._display_proc = None
 
+        self._destroy_embed_surface()
         self.active_display = ""
         self._last_frame_pixmap = None
         self.lbl_status.setText(i18n.t("native_preview_idle"))

@@ -96,6 +96,7 @@ class WorkspaceArea(QWidget):
         self.is_split_view = False
         self.is_terminal_open = True
         self.current_loaded_url = ""
+        self._last_preview_proj_dir = ""
         self.preview_mode = "web"
 
         self._reload_timer = QTimer(self)
@@ -650,32 +651,42 @@ class WorkspaceArea(QWidget):
             self.preview_mode = "web"
             self._set_preview_toolbar_mode("web")
             self.preview_mode_stack.setCurrentWidget(self.preview_stage)
+            self.preview_stage.show()
+            self.web_engine.show()
 
+            project_changed = (os.path.abspath(proj_dir) != self._last_preview_proj_dir)
+            self._last_preview_proj_dir = os.path.abspath(proj_dir)
             target_url = ""
 
             if proj_type == "php":
                 server_url = preview_server.start_server(proj_dir, mode="php")
                 target_url = f"{server_url}/"
             elif proj_type == "vanilla":
+                entry_rel = PreviewBundler.find_vanilla_entry_html(proj_dir)
+                entry_abs = os.path.join(proj_dir, entry_rel)
+                if os.path.isfile(entry_abs) and os.path.getsize(entry_abs) == 0:
+                    # AI dosyayı henüz 0 byte olarak yeni oluşturdu; içerik diske yazıldığında tazelenecek
+                    self._preview_dirty = True
+                    return
                 server_url = preview_server.start_server(proj_dir, mode="static")
-                target_url = f"{server_url}/index.html"
+                target_url = f"{server_url}/{entry_rel.lstrip('/')}"
             else:
                 bundle_html = PreviewBundler.bundle_workspace(proj_dir)
                 preview_server.set_dynamic_html(bundle_html)
                 server_url = preview_server.start_server(proj_dir, mode="static")
                 target_url = f"{server_url}/__preview__.html"
 
-            # 404 TUZAĞINI ÇÖZEN KONTROL: Tarayıcının gerçek anlık URL'sini kontrol et!
+            # 404 & önbellek tuzağını çözen kontrol: proje değiştiyse veya URL farklıysa doğrudan yükle
             browser_actual_url = self.web_engine.url().toString().rstrip('/')
             clean_target = target_url.rstrip('/')
 
-            # Eğer zorla anasayfa istendiyse veya tarayıcı başka/bozuk URL'deyse doğrudan köke git
-            if force_root_navigate or browser_actual_url != clean_target:
+            if force_root_navigate or project_changed or browser_actual_url != clean_target:
                 self.current_loaded_url = target_url
                 self.web_engine.load(QUrl(target_url))
             else:
-                # Gerçekten kökteyse arayüzü titretmeden tazele
-                self.web_engine.page().runJavaScript("window.location.reload();")
+                # Önbelleği atlayarak taze yükle (0-byte veya eski sürümün takılı kalmasını önler)
+                self.web_engine.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+            self.web_engine.update()
         else:
             self.native_preview.stop_preview()
             self.preview_mode = "web"
@@ -692,6 +703,8 @@ class WorkspaceArea(QWidget):
 
     def _on_project_opened(self, project_path):
         self._preview_dirty = True
+        self.current_loaded_url = ""
+        self._last_preview_proj_dir = ""
         self.terminal_dock.send_command(f'cd "{project_path}" && clear\n')
         self.plan_view.set_project_dir(project_path)
         self.timeline_view.set_project_dir(project_path)
@@ -706,6 +719,7 @@ class WorkspaceArea(QWidget):
         self.current_preview_errors = []
         self._preview_dirty = True
         self.current_loaded_url = ""
+        self._last_preview_proj_dir = ""
         self.native_preview.stop_preview()
         preview_server.stop_server()
         self.web_engine.setHtml(f"<h3 style='color:#888;text-align:center;margin-top:20%'>{i18n.t('preview_no_project')}</h3>")
