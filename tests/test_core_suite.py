@@ -609,6 +609,40 @@ class TestRegressionsV105(unittest.TestCase):
         self.assertIn("OK 1", hybrid[-1]["content"])
         self.assertIn("OK 2", hybrid[-1]["content"])
 
+    def test_ui_widgets_initialize_cleanly(self):
+        from PyQt6.QtWidgets import QApplication
+        from widgets.editor.tab_container import EditorTabContainer
+        from widgets.chat.sidebar import ChatSidebarWidget
+        from widgets.console_view import ConsoleViewWidget
+        from widgets.plan_view import PlanViewWidget
+        from widgets.timeline_view import TimelineViewWidget
+        from widgets.file_explorer import FileExplorerWidget
+        from widgets.quick_open_dialog import QuickOpenDialog
+        from widgets.project_search_dialog import ProjectSearchDialog
+        from widgets.flyout_menu import FlyoutMenu
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        tabs = EditorTabContainer()
+        chat = ChatSidebarWidget()
+        console = ConsoleViewWidget()
+        plan = PlanViewWidget()
+        timeline = TimelineViewWidget()
+        explorer = FileExplorerWidget()
+        quick_open = QuickOpenDialog()
+        proj_search = ProjectSearchDialog()
+        flyout = FlyoutMenu()
+
+        console.add_log("error", "", 0)
+        console.add_log("error", "Test error", 1)
+        console.clear_logs()
+
+        chat.cleanup_workers()
+        flyout.cleanup_workers()
+        for w in (tabs, chat, console, plan, timeline, explorer, quick_open, proj_search, flyout):
+            w.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

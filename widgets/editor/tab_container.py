@@ -298,7 +298,6 @@ class EditorTabContainer(QWidget):
         # 3. Satır İçi AI Düzenleyici (Ctrl + K)
         self.inline_ai_bar = InlineAIPromptBar(self)
         self.inline_ai_bar.submit_prompt.connect(self._on_inline_prompt_submitted)
-        self.inline_ai_bar.close_requested.connect(self.editor.setFocus)
         layout.addWidget(self.inline_ai_bar)
 
         # 4. Diff Banner
@@ -364,6 +363,7 @@ class EditorTabContainer(QWidget):
         self.editor.cursor_position_changed.connect(self._update_cursor_status)
         self.editor.textChanged.connect(self._on_editor_text_changed)
         self.editor.inline_ai_requested.connect(self.inline_ai_bar.show_prompt_bar)
+        self.inline_ai_bar.close_requested.connect(self.editor.setFocus)
         self.editor.find_requested.connect(self.toggle_find_bar)
         self.editor.goto_line_requested.connect(self._focus_goto_line)
         pn_layout.addWidget(self.editor, 1)
