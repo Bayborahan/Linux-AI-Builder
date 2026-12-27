@@ -185,12 +185,42 @@ class FlyoutMenu(QWidget):
 
         self.buttons[0].setChecked(True)
         self.right_stack.setCurrentIndex(0)
+        self.worker = None
+        self._retired_workers = []
+        self._cached_gpu_info = None
+        self._last_scan_online = None
+        self._last_scan_count = 0
 
         i18n.language_changed.connect(self.retranslate_ui)
 
         qApp = QApplication.instance()
         if qApp:
             qApp.installEventFilter(self)
+
+    def cleanup_workers(self):
+        for w in [self.worker, self._update_check_worker, self._update_install_worker] + list(self._retired_workers):
+            if w is not None and w.isRunning():
+                w.wait(1000)
+        self._retired_workers.clear()
+
+    def _retire_worker(self, w):
+        if w is None:
+            return
+        if w.isRunning():
+            if w not in self._retired_workers:
+                self._retired_workers.append(w)
+            try:
+                w.finished.connect(lambda worker=w: self._on_retired_worker_done(worker))
+            except Exception:
+                pass
+        else:
+            w.deleteLater()
+
+    def _on_retired_worker_done(self, w):
+        if w in self._retired_workers:
+            self._retired_workers.remove(w)
+        if w not in (self.worker, self._update_check_worker, self._update_install_worker):
+            w.deleteLater()
 
     def update_ui_theme(self, theme_mode):
         is_light = (theme_mode == "light")
@@ -328,6 +358,22 @@ class FlyoutMenu(QWidget):
         self.chk_auto_update.setText(i18n.t("update_chk_auto"))
         if not self._latest_update_info:
             self.lbl_upd_status.setText(i18n.t("update_status_idle"))
+        else:
+            info = self._latest_update_info
+            if info.get("has_update"):
+                ver = info.get("latest_version", "")
+                pkg = info.get("asset_name") or info.get("pkg_format", "")
+                self.lbl_upd_status.setText(i18n.t("update_status_available").replace("{ver}", f"v{ver}").replace("{pkg}", pkg))
+                self.btn_install_update.setText(f" {i18n.t('update_btn_install')} (v{ver})")
+            elif info.get("ok"):
+                self.lbl_upd_status.setText(i18n.t("update_status_uptodate").replace("{ver}", f"v{info.get('current_version', '')}"))
+
+        if self._last_scan_online is True:
+            self.lbl_status.setText(i18n.t("flyout_status_online").replace("{count}", str(self._last_scan_count)))
+        elif self._last_scan_online is False:
+            self.lbl_status.setText(i18n.t("flyout_status_server_down"))
+        else:
+            self.lbl_status.setText(i18n.t("flyout_status_offline"))
 
     def _wrap_in_scroll(self, content_widget):
         content_widget.setObjectName("flyoutPage")
@@ -344,16 +390,32 @@ class FlyoutMenu(QWidget):
 
     def eventFilter(self, obj, event):
         if self.isVisible() and event.type() == QEvent.Type.MouseButtonPress:
+            # Açık QComboBox açılır listeleri veya diyalog pencerelerindeki tıklamalarda menüyü kapatma
+            active_popup = QApplication.activePopupWidget()
+            if active_popup is not None and active_popup is not self:
+                return super().eventFilter(obj, event)
+            if QApplication.activeModalWidget() is not None:
+                return super().eventFilter(obj, event)
+
             pos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
-            if self.parentWidget() and not self.geometry().contains(self.parentWidget().mapFromGlobal(pos)):
-                self.hide_menu()
-                return False
+            parent_w = self.parentWidget()
+            if parent_w:
+                # Hamburger butonuna basıldığında kapanıp hemen tekrar açılma sıçramasını önle
+                ham = getattr(parent_w, "btn_hamburger", None)
+                if ham is not None and ham.rect().contains(ham.mapFromGlobal(pos)):
+                    return super().eventFilter(obj, event)
+                if not self.geometry().contains(parent_w.mapFromGlobal(pos)):
+                    self.hide_menu()
+                    return False
         return super().eventFilter(obj, event)
 
     def _on_category_hover(self, index):
+        is_light = (settings.get_effective_theme() == "light")
+        accent = "#0284c7" if is_light else "#38bdf8"
+        muted = "#475569" if is_light else "#a1a1aa"
         for i, btn in enumerate(self.buttons):
             btn.setChecked(i == index)
-            btn.setIcon(get_svg_icon(btn.icon_name, color="#38bdf8" if i == index else "#a1a1aa", size=16))
+            btn.setIcon(get_svg_icon(btn.icon_name, color=accent if i == index else muted, size=16))
         self.right_stack.setCurrentIndex(index)
 
     def _build_page_ui_appearance(self):
@@ -653,8 +715,18 @@ class FlyoutMenu(QWidget):
         settings.set("endpoints", endpoints)
 
     def _on_model_selected(self, idx):
-        model_name = self.cb_models.currentText()
-        if model_name and "taranmadı" not in model_name and "scanned" not in model_name:
+        if idx < 0:
+            return
+        # Placeholder / hata satırlarının kayıtlı modeli ezmesini engelle
+        if self.cb_models.itemData(idx) == "__placeholder__":
+            return
+        model_name = self.cb_models.currentText().strip()
+        invalid_placeholders = {
+            i18n.t("flyout_no_models"),
+            i18n.t("flyout_conn_failed"),
+            i18n.t("flyout_server_no_models"),
+        }
+        if model_name and model_name not in invalid_placeholders and "taranmadı" not in model_name and "scanned" not in model_name:
             settings.set("selected_model", model_name)
             main_w = self.window()
             if hasattr(main_w, "chat_panel"):
@@ -800,13 +872,16 @@ class FlyoutMenu(QWidget):
                         break
         except Exception:
             pass
-        try:
-            res = subprocess.run(["lspci"], capture_output=True, text=True, timeout=1.5)
-            vga = [l.split(": ", 1)[-1] for l in res.stdout.splitlines() if "VGA" in l or "Display" in l or "3D" in l]
-            if vga:
-                gpu_info = " / ".join(vga[:2])
-        except Exception:
-            pass
+        if getattr(self, "_cached_gpu_info", None) is None:
+            try:
+                from core.env_utils import clean_subprocess_env
+                res = subprocess.run(["lspci"], capture_output=True, text=True, timeout=1.5, env=clean_subprocess_env())
+                vga = [l.split(": ", 1)[-1] for l in res.stdout.splitlines() if "VGA" in l or "Display" in l or "3D" in l]
+                self._cached_gpu_info = " / ".join(vga[:2]) if vga else ""
+            except Exception:
+                self._cached_gpu_info = ""
+        if self._cached_gpu_info:
+            gpu_info = self._cached_gpu_info
 
         return (
             f"{i18n.t('hw_cpu')} {cpu_name} ({cores} Thread)<br>"
@@ -961,6 +1036,8 @@ class FlyoutMenu(QWidget):
                 self.lbl_upd_status.setStyleSheet("color: #4ade80; font-size: 11px; border: none; background: transparent;")
 
     def _start_install_update(self):
+        if self._update_install_worker and self._update_install_worker.isRunning():
+            return
         info = self._latest_update_info or {}
         asset_url = info.get("asset_url")
         asset_name = info.get("asset_name")
@@ -1034,13 +1111,25 @@ class FlyoutMenu(QWidget):
         self.lbl_status.setText(i18n.t("flyout_status_connecting"))
         self.lbl_status.setStyleSheet("color: #facc15; font-size: 12px;")
 
-        self.worker = ModelScannerWorker(p, ep, api_key=self.txt_api_key.text().strip())
-        self.worker.scan_complete.connect(self._on_scan_result)
-        self.worker.start()
+        if self.worker is not None:
+            try:
+                self.worker.scan_complete.disconnect(self._on_scan_result)
+            except Exception:
+                pass
+            self._retire_worker(self.worker)
+
+        w = ModelScannerWorker(p, ep, api_key=self.txt_api_key.text().strip())
+        w.scan_complete.connect(self._on_scan_result)
+        w.finished.connect(lambda worker=w: self._on_retired_worker_done(worker))
+        self.worker = w
+        w.start()
 
     def _on_scan_result(self, provider, models, is_online):
+        self._last_scan_online = bool(is_online)
+        self._last_scan_count = len(models or [])
         self.btn_scan.setEnabled(True)
         self.btn_scan.setText(i18n.t("flyout_btn_scan"))
+        self.cb_models.blockSignals(True)
         self.cb_models.clear()
 
         if is_online:
@@ -1056,11 +1145,12 @@ class FlyoutMenu(QWidget):
                     self.cb_models.setCurrentIndex(0)
                     settings.set("selected_model", models[0])
             else:
-                self.cb_models.addItem(i18n.t("flyout_server_no_models"))
+                self.cb_models.addItem(i18n.t("flyout_server_no_models"), "__placeholder__")
         else:
             self.lbl_status.setText(i18n.t("flyout_status_server_down"))
             self.lbl_status.setStyleSheet("color: #ef4444; font-size: 12px;")
-            self.cb_models.addItem(i18n.t("flyout_conn_failed"))
+            self.cb_models.addItem(i18n.t("flyout_conn_failed"), "__placeholder__")
+        self.cb_models.blockSignals(False)
 
         main_w = self.window()
         if hasattr(main_w, "chat_panel") and hasattr(main_w.chat_panel, "sync_server_status"):

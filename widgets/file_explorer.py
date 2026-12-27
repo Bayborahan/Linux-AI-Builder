@@ -15,6 +15,8 @@ from core.settings_manager import settings
 
 class FileExplorerWidget(QWidget):
     file_opened = pyqtSignal(str)
+    file_renamed = pyqtSignal(str, str)
+    file_deleted = pyqtSignal(str)
     project_opened_signal = pyqtSignal(str)
     project_closed_signal = pyqtSignal()
 
@@ -84,13 +86,9 @@ class FileExplorerWidget(QWidget):
         fb_layout.addWidget(self.txt_filter, 1)
         layout.addWidget(filter_bar)
 
-        self.file_model = QFileSystemModel()
+        self.file_model = QFileSystemModel(self)
         self.tree_view = QTreeView()
-        self.tree_view.setModel(self.file_model)
         self.tree_view.setHeaderHidden(True)
-        self.tree_view.hideColumn(1)
-        self.tree_view.hideColumn(2)
-        self.tree_view.hideColumn(3)
         self.tree_view.setMinimumWidth(60)
         self.tree_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree_view.customContextMenuRequested.connect(self._show_context_menu)
@@ -99,6 +97,8 @@ class FileExplorerWidget(QWidget):
 
         if self.current_project_dir:
             self.set_root_directory(self.current_project_dir, trigger_sync=True)
+        else:
+            self.tree_view.setModel(None)
 
         i18n.language_changed.connect(self.retranslate_ui)
 
@@ -138,6 +138,11 @@ class FileExplorerWidget(QWidget):
     def set_root_directory(self, dir_path, trigger_sync=True):
         if os.path.exists(dir_path) and os.path.isdir(dir_path):
             self.current_project_dir = os.path.abspath(dir_path)
+            if self.tree_view.model() is not self.file_model:
+                self.tree_view.setModel(self.file_model)
+                self.tree_view.hideColumn(1)
+                self.tree_view.hideColumn(2)
+                self.tree_view.hideColumn(3)
             self.file_model.setRootPath(self.current_project_dir)
             self.tree_view.setRootIndex(self.file_model.index(self.current_project_dir))
             settings.set("last_project_path", self.current_project_dir)
@@ -148,6 +153,11 @@ class FileExplorerWidget(QWidget):
 
     def refresh_tree(self):
         if self.current_project_dir:
+            if self.tree_view.model() is not self.file_model:
+                self.tree_view.setModel(self.file_model)
+                self.tree_view.hideColumn(1)
+                self.tree_view.hideColumn(2)
+                self.tree_view.hideColumn(3)
             self.file_model.setRootPath("")
             self.file_model.setRootPath(self.current_project_dir)
             self.tree_view.setRootIndex(self.file_model.index(self.current_project_dir))
@@ -156,7 +166,8 @@ class FileExplorerWidget(QWidget):
         self.current_project_dir = ""
         settings.set("last_project_path", "")
         self.title_lbl.setText(i18n.t("workspace_title"))
-        self.tree_view.setRootIndex(self.file_model.index(""))
+        self.file_model.setRootPath("")
+        self.tree_view.setModel(None)
         self.project_closed_signal.emit()
 
     def _on_item_clicked(self, index):
@@ -217,12 +228,15 @@ class FileExplorerWidget(QWidget):
     def _create_file_in_dir(self, parent_dir):
         name, ok = QInputDialog.getText(self, i18n.t("dialog_new_file_title"), i18n.t("dialog_new_file_prompt"))
         if ok and name.strip():
-            full_path = os.path.join(parent_dir, name.strip())
-            os.makedirs(os.path.dirname(full_path), exist_ok=True)
-            if not os.path.exists(full_path):
-                with open(full_path, "w", encoding="utf-8") as f:
-                    f.write("")
-            self.file_opened.emit(full_path)
+            try:
+                full_path = os.path.join(parent_dir, name.strip())
+                os.makedirs(os.path.dirname(full_path), exist_ok=True)
+                if not os.path.exists(full_path):
+                    with open(full_path, "w", encoding="utf-8") as f:
+                        f.write("")
+                self.file_opened.emit(full_path)
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("dialog_new_file_title"), str(e))
 
     def create_new_folder(self):
         if self.current_project_dir:
@@ -231,24 +245,38 @@ class FileExplorerWidget(QWidget):
     def _create_folder_in_dir(self, parent_dir):
         name, ok = QInputDialog.getText(self, i18n.t("dialog_new_folder_title"), i18n.t("dialog_new_folder_prompt"))
         if ok and name.strip():
-            os.makedirs(os.path.join(parent_dir, name.strip()), exist_ok=True)
+            try:
+                os.makedirs(os.path.join(parent_dir, name.strip()), exist_ok=True)
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("dialog_new_folder_title"), str(e))
 
     def _rename_path(self, target_path):
         old_name = os.path.basename(target_path)
         new_name, ok = QInputDialog.getText(self, i18n.t("dialog_rename_title"), i18n.t("dialog_rename_prompt"), text=old_name)
         if ok and new_name.strip() and new_name.strip() != old_name:
             new_path = os.path.join(os.path.dirname(target_path), new_name.strip())
-            os.rename(target_path, new_path)
+            if os.path.exists(new_path):
+                QMessageBox.warning(self, i18n.t("dialog_rename_title"), f"'{new_name.strip()}' already exists.")
+                return
+            try:
+                os.rename(target_path, new_path)
+                self.file_renamed.emit(target_path, new_path)
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("dialog_rename_title"), str(e))
 
     def _delete_path(self, target_path):
         name = os.path.basename(target_path)
         msg = i18n.t("dialog_delete_msg").replace("{name}", name)
         reply = QMessageBox.question(self, i18n.t("dialog_delete_title"), msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
-            if os.path.isdir(target_path):
-                shutil.rmtree(target_path)
-            else:
-                os.remove(target_path)
+            try:
+                if os.path.isdir(target_path):
+                    shutil.rmtree(target_path)
+                else:
+                    os.remove(target_path)
+                self.file_deleted.emit(target_path)
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("dialog_delete_title"), str(e))
 
     def open_project_folder(self):
         folder = QFileDialog.getExistingDirectory(self, i18n.t("dialog_open_proj_title"), self.current_project_dir or QDir.homePath())
@@ -268,15 +296,20 @@ class FileExplorerWidget(QWidget):
         if not self.current_project_dir:
             return
         cleaned = 0
-        for root, dirs, files in os.walk(self.current_project_dir, topdown=False):
-            for d in dirs:
-                if d in ("__pycache__", ".pytest_cache", ".ruff_cache"):
-                    shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-                    cleaned += 1
+        skip_dirs = {".git", "venv", ".venv", "env", "node_modules", ".snapshots", "target"}
+        for root, dirs, files in os.walk(self.current_project_dir, topdown=True):
+            to_remove = [d for d in dirs if d in ("__pycache__", ".pytest_cache", ".ruff_cache")]
+            for d in to_remove:
+                shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+                cleaned += 1
+            dirs[:] = [d for d in dirs if d not in skip_dirs and d not in to_remove]
             for f in files:
                 if f.endswith((".pyc", ".pyo", ".DS_Store")) or f.startswith(("temp_", "draft_")):
-                    os.remove(os.path.join(root, f))
-                    cleaned += 1
+                    try:
+                        os.remove(os.path.join(root, f))
+                        cleaned += 1
+                    except OSError:
+                        pass
         msg = i18n.t("dialog_clean_msg").replace("{count}", str(cleaned))
         QMessageBox.information(self, i18n.t("dialog_clean_title"), msg)
 
@@ -286,12 +319,18 @@ class FileExplorerWidget(QWidget):
         name = os.path.basename(self.current_project_dir)
         save_p, _ = QFileDialog.getSaveFileName(self, i18n.t("dialog_zip_title"), f"{name}.zip", "ZIP (*.zip)")
         if save_p:
-            with zipfile.ZipFile(save_p, 'w', zipfile.ZIP_DEFLATED) as z:
-                for root, _, files in os.walk(self.current_project_dir):
-                    if any(ign in root for ign in ["venv", ".git", "__pycache__"]):
-                        continue
-                    for f in files:
-                        fp = os.path.join(root, f)
-                        z.write(fp, os.path.relpath(fp, self.current_project_dir))
-            msg = i18n.t("dialog_zip_msg").replace("{path}", save_p)
-            QMessageBox.information(self, i18n.t("dialog_zip_title"), msg)
+            save_real = os.path.realpath(save_p)
+            skip_dirs = {"venv", ".venv", "env", ".git", "__pycache__", "node_modules", ".snapshots", "target", "dist", "build"}
+            try:
+                with zipfile.ZipFile(save_p, 'w', zipfile.ZIP_DEFLATED) as z:
+                    for root, dirs, files in os.walk(self.current_project_dir):
+                        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                        for f in sorted(files):
+                            fp = os.path.join(root, f)
+                            if os.path.realpath(fp) == save_real:
+                                continue
+                            z.write(fp, os.path.relpath(fp, self.current_project_dir))
+                msg = i18n.t("dialog_zip_msg").replace("{path}", save_p)
+                QMessageBox.information(self, i18n.t("dialog_zip_title"), msg)
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("dialog_zip_title"), str(e))

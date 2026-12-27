@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from core.i18n import i18n
+from core.settings_manager import settings
 from ui.icons import get_svg_icon
 
 class ConsoleLogCard(QFrame):
@@ -23,56 +24,74 @@ class ConsoleLogCard(QFrame):
 
         # Teşhis Kategori Ayrıştırması
         clean_msg = message
-        category_tag = i18n.t("console_tag_error") if level == "error" else i18n.t("console_tag_warn")
-        border_col = "#ef4444"
-        bg_col = "rgba(69, 10, 10, 0.4)"
-        icon_name = "alert_circle"
-        icon_color = "#ef4444"
-        tag_style = "background: #7f1d1d; color: #fca5a5;"
+        self.tag_key = "console_tag_error"
+        self.border_col = "#ef4444"
+        self.bg_col_dark = "rgba(69, 10, 10, 0.4)"
+        self.bg_col_light = "#fef2f2"
+        self.icon_name = "alert_circle"
+        self.icon_color = "#ef4444"
+        self.tag_style_dark = "background: #7f1d1d; color: #fca5a5;"
+        self.tag_style_light = "background: #fee2e2; color: #b91c1c;"
+
+        if level == "info":
+            self.tag_key = "console_tag_info"
+            self.border_col = "#0284c7"
+            self.bg_col_dark = "rgba(12, 74, 110, 0.28)"
+            self.bg_col_light = "#f0f9ff"
+            self.icon_name = "info"
+            self.icon_color = "#38bdf8"
+            self.tag_style_dark = "background: #0c4a6e; color: #bae6fd;"
+            self.tag_style_light = "background: #e0f2fe; color: #0369a1;"
+        elif level == "warn":
+            self.tag_key = "console_tag_warn"
+            self.border_col = "#f59e0b"
+            self.bg_col_dark = "rgba(120, 53, 15, 0.28)"
+            self.bg_col_light = "#fffbeb"
+            self.icon_name = "alert_triangle"
+            self.icon_color = "#f59e0b"
+            self.tag_style_dark = "background: #78350f; color: #fde68a;"
+            self.tag_style_light = "background: #fef3c7; color: #b45309;"
 
         if "[RESOURCE_404]" in message:
-            category_tag = i18n.t("console_tag_404")
-            border_col = "#f43f5e"
-            bg_col = "rgba(136, 19, 55, 0.35)"
-            icon_name = "alert_circle"
-            icon_color = "#fb7185"
-            tag_style = "background: #881337; color: #fecdd3;"
+            self.tag_key = "console_tag_404"
+            self.border_col = "#f43f5e"
+            self.bg_col_dark = "rgba(136, 19, 55, 0.35)"
+            self.bg_col_light = "#fff1f2"
+            self.icon_name = "alert_circle"
+            self.icon_color = "#fb7185"
+            self.tag_style_dark = "background: #881337; color: #fecdd3;"
+            self.tag_style_light = "background: #ffe4e6; color: #be123c;"
             clean_msg = message.replace("[RESOURCE_404]", "").strip()
         elif "[UI_OVERFLOW]" in message or "[UI_ANOMALY]" in message or "[UI_EMPTY_BUTTON]" in message:
-            category_tag = i18n.t("console_tag_anomaly")
-            border_col = "#f59e0b"
-            bg_col = "rgba(120, 53, 15, 0.3)"
-            icon_name = "alert_triangle"
-            icon_color = "#fbbf24"
-            tag_style = "background: #78350f; color: #fde68a;"
+            self.tag_key = "console_tag_anomaly"
+            self.border_col = "#f59e0b"
+            self.bg_col_dark = "rgba(120, 53, 15, 0.3)"
+            self.bg_col_light = "#fffbeb"
+            self.icon_name = "alert_triangle"
+            self.icon_color = "#fbbf24"
+            self.tag_style_dark = "background: #78350f; color: #fde68a;"
+            self.tag_style_light = "background: #fef3c7; color: #b45309;"
             clean_msg = re.sub(r'\[UI_[A-Z_]+\]', '', message).strip()
         elif "[NETWORK_ERROR]" in message or "[FETCH_FAILED]" in message:
-            category_tag = i18n.t("console_tag_network")
-            border_col = "#d946ef"
-            bg_col = "rgba(112, 26, 117, 0.3)"
-            icon_name = "alert_circle"
-            icon_color = "#e879f9"
-            tag_style = "background: #701a75; color: #f5d0fe;"
+            self.tag_key = "console_tag_network"
+            self.border_col = "#d946ef"
+            self.bg_col_dark = "rgba(112, 26, 117, 0.3)"
+            self.bg_col_light = "#fdf4ff"
+            self.icon_name = "alert_circle"
+            self.icon_color = "#e879f9"
+            self.tag_style_dark = "background: #701a75; color: #f5d0fe;"
+            self.tag_style_light = "background: #fae8ff; color: #86198f;"
             clean_msg = re.sub(r'\[[A-Z_]+\]', '', message).strip()
         elif "[SYNTAX_ERROR]" in message:
-            category_tag = i18n.t("console_tag_syntax")
-            border_col = "#dc2626"
-            bg_col = "rgba(127, 29, 29, 0.4)"
-            icon_name = "alert_circle"
-            icon_color = "#f87171"
-            tag_style = "background: #991b1b; color: #fecaca;"
+            self.tag_key = "console_tag_syntax"
+            self.border_col = "#dc2626"
+            self.bg_col_dark = "rgba(127, 29, 29, 0.4)"
+            self.bg_col_light = "#fef2f2"
+            self.icon_name = "alert_circle"
+            self.icon_color = "#f87171"
+            self.tag_style_dark = "background: #991b1b; color: #fecaca;"
+            self.tag_style_light = "background: #fee2e2; color: #991b1b;"
             clean_msg = message.replace("[SYNTAX_ERROR]", "").strip()
-
-        self.setStyleSheet(f"""
-            ConsoleLogCard {{
-                background-color: {bg_col};
-                border: 1px solid {border_col};
-                border-left: 4px solid {border_col};
-                border-radius: 6px;
-                padding: 6px;
-                margin-bottom: 4px;
-            }}
-        """)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 6)
@@ -81,62 +100,95 @@ class ConsoleLogCard(QFrame):
         top_h = QHBoxLayout()
         top_h.setSpacing(6)
 
-        lbl_time = QLabel(self.timestamp)
-        lbl_time.setStyleSheet("color: #71717a; font-family: monospace; font-size: 10px; border:none; background:transparent;")
-        top_h.addWidget(lbl_time)
+        self.lbl_time = QLabel(self.timestamp)
+        self.lbl_time.setStyleSheet("color: #71717a; font-family: monospace; font-size: 10px; border:none; background:transparent;")
+        top_h.addWidget(self.lbl_time)
 
         lbl_icon = QLabel()
-        lbl_icon.setPixmap(get_svg_icon(icon_name, color=icon_color, size=13).pixmap(13, 13))
+        lbl_icon.setPixmap(get_svg_icon(self.icon_name, color=self.icon_color, size=13).pixmap(13, 13))
         lbl_icon.setStyleSheet("border:none; background:transparent;")
         top_h.addWidget(lbl_icon)
 
-        lbl_tag = QLabel(f" {category_tag} ")
-        lbl_tag.setStyleSheet(f"{tag_style} font-size: 10px; font-weight: bold; border-radius: 3px; padding: 1px 4px; border:none;")
-        top_h.addWidget(lbl_tag)
+        self.lbl_tag = QLabel(f" {i18n.t(self.tag_key)} ")
+        top_h.addWidget(self.lbl_tag)
 
         self.lbl_count = QLabel(f"x{self.count}")
         self.lbl_count.setStyleSheet("background: #27272a; color: #fbbf24; font-size: 9px; font-weight: bold; padding: 1px 4px; border-radius: 3px; border:none;")
         self.lbl_count.setVisible(self.count > 1)
         top_h.addWidget(self.lbl_count)
 
+        self.btn_goto = None
         if line > 0:
             btn_goto_text = i18n.t("console_btn_goto").replace("{line}", str(line))
-            btn_goto = QPushButton(btn_goto_text)
-            btn_goto.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_goto.setStyleSheet("background: transparent; color: #38bdf8; font-size: 10.5px; font-family: monospace; border: none; text-decoration: underline;")
-            btn_goto.clicked.connect(lambda: self.goto_line_requested.emit(self.line))
-            top_h.addWidget(btn_goto)
+            self.btn_goto = QPushButton(btn_goto_text)
+            self.btn_goto.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_goto.setStyleSheet("background: transparent; color: #0284c7; font-size: 10.5px; font-family: monospace; border: none; text-decoration: underline;")
+            self.btn_goto.clicked.connect(lambda: self.goto_line_requested.emit(self.line))
+            top_h.addWidget(self.btn_goto)
 
         top_h.addStretch()
 
+        self.btn_fix = None
+        self.btn_deep_fix = None
         if level in ("error", "warn"):
-            btn_fix = QPushButton(f" {i18n.t('console_btn_fix')}")
-            btn_fix.setIcon(get_svg_icon("zap", color="#ffffff", size=11))
-            btn_fix.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_fix.setStyleSheet("""
+            self.btn_fix = QPushButton(f" {i18n.t('console_btn_fix')}")
+            self.btn_fix.setIcon(get_svg_icon("zap", color="#ffffff", size=11))
+            self.btn_fix.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_fix.setStyleSheet("""
                 QPushButton { background: #dc2626; color: #fff; font-size: 10px; font-weight: bold; border: none; border-radius: 4px; padding: 2px 7px; }
                 QPushButton:hover { background: #b91c1c; }
             """)
-            btn_fix.clicked.connect(self._on_fix_clicked)
-            top_h.addWidget(btn_fix)
+            self.btn_fix.clicked.connect(self._on_fix_clicked)
+            top_h.addWidget(self.btn_fix)
 
-            btn_deep_fix = QPushButton(f" {i18n.t('console_btn_deep_fix')}")
-            btn_deep_fix.setIcon(get_svg_icon("brain", color="#d8b4fe", size=11))
-            btn_deep_fix.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_deep_fix.setStyleSheet("""
+            self.btn_deep_fix = QPushButton(f" {i18n.t('console_btn_deep_fix')}")
+            self.btn_deep_fix.setIcon(get_svg_icon("brain", color="#d8b4fe", size=11))
+            self.btn_deep_fix.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_deep_fix.setStyleSheet("""
                 QPushButton { background: #581c87; color: #d8b4fe; border: 1px solid #7e22ce; font-size: 10px; font-weight: bold; border-radius: 4px; padding: 2px 7px; }
                 QPushButton:hover { background: #6b21a8; color: #fff; }
             """)
-            btn_deep_fix.clicked.connect(self._on_deep_fix_clicked)
-            top_h.addWidget(btn_deep_fix)
+            self.btn_deep_fix.clicked.connect(self._on_deep_fix_clicked)
+            top_h.addWidget(self.btn_deep_fix)
 
         layout.addLayout(top_h)
 
         self.lbl_msg = QLabel(clean_msg)
         self.lbl_msg.setWordWrap(True)
         self.lbl_msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lbl_msg.setStyleSheet("color: #f1f5f9; font-family: monospace; font-size: 11px; border:none; background:transparent;")
         layout.addWidget(self.lbl_msg)
+
+        self.update_ui_theme(settings.get_effective_theme())
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        bg_col = self.bg_col_light if is_light else self.bg_col_dark
+        tag_style = self.tag_style_light if is_light else self.tag_style_dark
+        msg_fg = "#0f172a" if is_light else "#f1f5f9"
+        goto_fg = "#0284c7" if is_light else "#38bdf8"
+        self.setStyleSheet(f"""
+            ConsoleLogCard {{
+                background-color: {bg_col};
+                border: 1px solid {self.border_col};
+                border-left: 4px solid {self.border_col};
+                border-radius: 6px;
+                padding: 6px;
+                margin-bottom: 4px;
+            }}
+        """)
+        self.lbl_tag.setStyleSheet(f"{tag_style} font-size: 10px; font-weight: bold; border-radius: 3px; padding: 1px 4px; border:none;")
+        self.lbl_msg.setStyleSheet(f"color: {msg_fg}; font-family: monospace; font-size: 11px; border:none; background:transparent;")
+        if self.btn_goto:
+            self.btn_goto.setStyleSheet(f"background: transparent; color: {goto_fg}; font-size: 10.5px; font-family: monospace; border: none; text-decoration: underline;")
+
+    def retranslate_ui(self):
+        self.lbl_tag.setText(f" {i18n.t(self.tag_key)} ")
+        if self.btn_goto:
+            self.btn_goto.setText(i18n.t("console_btn_goto").replace("{line}", str(self.line)))
+        if self.btn_fix:
+            self.btn_fix.setText(f" {i18n.t('console_btn_fix')}")
+        if self.btn_deep_fix:
+            self.btn_deep_fix.setText(f" {i18n.t('console_btn_deep_fix')}")
 
     def increment_count(self):
         self.count += 1
@@ -144,20 +196,30 @@ class ConsoleLogCard(QFrame):
         self.lbl_count.show()
 
     def _on_fix_clicked(self):
-        prompt = f"Aşağıdaki sorunu/hatayı incele ve projeyi düzelterek çöz:\n```text\n{self.raw_message}\nSatır: {self.line}\n```"
+        if i18n.current_lang == "en":
+            prompt = f"Analyze and fix the following error/issue in the project:\n```text\n{self.raw_message}\nLine: {self.line}\n```"
+        else:
+            prompt = f"Aşağıdaki sorunu/hatayı incele ve projeyi düzelterek çöz:\n```text\n{self.raw_message}\nSatır: {self.line}\n```"
         self.fix_requested.emit(prompt)
 
     def _on_deep_fix_clicked(self):
-        prompt = (
-            f"Aşağıdaki sorunu derinlemesine analiz et ve mimari düzeyde sağlamlaştır:\n```text\n{self.raw_message}\nSatır: {self.line}\n```\n"
-            "Geçici bir yama yerine bileşenin veri akışını, stilini ve referanslarını kökten düzelt."
-        )
+        if i18n.current_lang == "en":
+            prompt = (
+                f"Perform a deep root-cause analysis and fix the following issue architecturally:\n```text\n{self.raw_message}\nLine: {self.line}\n```\n"
+                "Fix the underlying data flow, styling, and references cleanly instead of applying a temporary band-aid."
+            )
+        else:
+            prompt = (
+                f"Aşağıdaki sorunu derinlemesine analiz et ve mimari düzeyde sağlamlaştır:\n```text\n{self.raw_message}\nSatır: {self.line}\n```\n"
+                "Geçici bir yama yerine bileşenin veri akışını, stilini ve referanslarını kökten düzelt."
+            )
         self.fix_requested.emit(prompt)
 
 
 class ConsoleViewWidget(QWidget):
     fix_error_requested = pyqtSignal(str)
     jump_to_line_requested = pyqtSignal(int)
+    logs_cleared = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -222,10 +284,28 @@ class ConsoleViewWidget(QWidget):
 
         i18n.language_changed.connect(self.retranslate_ui)
 
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        bg_scroll = "#f8fafc" if is_light else "#0c0c0e"
+        bdr = "#cbd5e1" if is_light else "#27272a"
+        in_bg = "#ffffff" if is_light else "#18181b"
+        in_fg = "#0f172a" if is_light else "#eeeeee"
+        btn_bg = "#e2e8f0" if is_light else "#27272a"
+        btn_fg = "#475569" if is_light else "#94a3b8"
+        self.txt_search.setStyleSheet(f"background: {in_bg}; color: {in_fg}; border: 1px solid {bdr}; border-radius: 4px; padding: 3px 6px; font-size: 11px;")
+        self.btn_clear.setStyleSheet(f"background: {btn_bg}; color: {btn_fg}; border: none; border-radius: 4px; padding: 4px 10px; font-size: 11px;")
+        self.scroll.setStyleSheet(f"QScrollArea {{ border: 1px solid {bdr}; border-radius: 8px; background: {bg_scroll}; }}")
+        self.container.setStyleSheet(f"background: {bg_scroll};")
+        self._set_filter(self.current_filter)
+        for log in self.logs:
+            log["card"].update_ui_theme(theme_mode)
+
     def retranslate_ui(self):
         self.txt_search.setPlaceholderText(i18n.t("console_search"))
         self.btn_fix_all.setText(f" {i18n.t('console_fix_all')}")
         self.btn_clear.setText(f" {i18n.t('console_clear')}")
+        for log in self.logs:
+            log["card"].retranslate_ui()
         self._update_counts()
 
     def _create_filter_btn(self, text, filter_type, icon_name, is_active=False, icon_color=None):
@@ -237,10 +317,14 @@ class ConsoleViewWidget(QWidget):
         return btn
 
     def _style_filter_btn(self, btn, is_active):
+        is_light = (settings.get_effective_theme() == "light")
         if is_active:
             btn.setStyleSheet("background: #2563eb; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
         else:
-            btn.setStyleSheet("background: #27272a; color: #94a3b8; border: 1px solid #3f3f46; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
+            bg = "#e2e8f0" if is_light else "#27272a"
+            fg = "#475569" if is_light else "#94a3b8"
+            bdr = "#cbd5e1" if is_light else "#3f3f46"
+            btn.setStyleSheet(f"background: {bg}; color: {fg}; border: 1px solid {bdr}; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
 
     def _set_filter(self, f_type):
         self.current_filter = f_type
@@ -251,17 +335,22 @@ class ConsoleViewWidget(QWidget):
         self._apply_filter()
 
     def add_log(self, level, message, line=0):
-        err_key = f"{level}_{message.strip().splitlines()[0]}_{line}"
+        raw_msg = str(message or "")
+        stripped = raw_msg.strip()
+        if not stripped:
+            return False
+        first_line = stripped.splitlines()[0]
+        err_key = f"{level}_{first_line}_{line}"
         if level in ("error", "warn") and err_key in self.seen_error_map:
             self.seen_error_map[err_key]["card"].increment_count()
-            return
+            return False
 
         ts = datetime.now().strftime("%H:%M:%S")
-        card = ConsoleLogCard(level, message, line, timestamp=ts)
+        card = ConsoleLogCard(level, raw_msg, line, timestamp=ts)
         card.fix_requested.connect(self.fix_error_requested.emit)
         card.goto_line_requested.connect(self.jump_to_line_requested.emit)
 
-        log_item = {"level": level, "message": message, "line": line, "card": card}
+        log_item = {"level": level, "message": raw_msg, "line": line, "card": card}
         if level in ("error", "warn"):
             self.seen_error_map[err_key] = log_item
 
@@ -269,13 +358,16 @@ class ConsoleViewWidget(QWidget):
         self.list_layout.insertWidget(self.list_layout.count() - 1, card)
         self._update_counts()
         self._apply_filter()
+        return True
 
-    def clear_logs(self):
+    def clear_logs(self, emit_signal=True):
         for log in self.logs:
             log["card"].deleteLater()
         self.logs.clear()
         self.seen_error_map.clear()
         self._update_counts()
+        if emit_signal:
+            self.logs_cleared.emit()
 
     def _update_counts(self):
         total = len(self.logs)
@@ -297,8 +389,11 @@ class ConsoleViewWidget(QWidget):
             log["card"].setVisible(matches_level and matches_query)
 
     def _fix_all_errors(self):
-        criticals = [f"- {l['message']} (Satır: {l['line']})" for l in self.logs if l["level"] in ("error", "warn")]
+        criticals = [f"- {l['message']} (Line: {l['line']})" for l in self.logs if l["level"] in ("error", "warn")]
         if not criticals:
             return
-        prompt = "Projede aşağıdaki teşhis ve çalışma zamanı sorunları tespit edildi. Tümünü analiz edip düzelt:\n" + "\n".join(criticals[:6])
+        if i18n.current_lang == "en":
+            prompt = "The following diagnostic and runtime issues were detected in the project. Analyze and fix all of them:\n" + "\n".join(criticals[:6])
+        else:
+            prompt = "Projede aşağıdaki teşhis ve çalışma zamanı sorunları tespit edildi. Tümünü analiz edip düzelt:\n" + "\n".join(criticals[:6])
         self.fix_error_requested.emit(prompt)

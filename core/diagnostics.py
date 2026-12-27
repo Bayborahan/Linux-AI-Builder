@@ -4,6 +4,7 @@ import ast
 import json
 import subprocess
 import shutil
+from core.env_utils import clean_subprocess_env
 
 class ProjectDiagnosticsEngine:
     @staticmethod
@@ -48,8 +49,8 @@ class ProjectDiagnosticsEngine:
                     i += 1
                 continue
 
-            # Çift tırnak veya tek tırnak string (Rust lifetime 'a hariç)
-            if ch == '"' or (ch == "'" and not (is_rust and nxt.isalpha() and (i + 2 >= n or content[i + 2] != "'"))):
+            # Çift tırnak veya tek tırnak string (Rust lifetime 'a ve '_ hariç)
+            if ch == '"' or (ch == "'" and not (is_rust and (nxt.isalpha() or nxt == "_") and (i + 2 >= n or content[i + 2] != "'"))):
                 quote = ch
                 i += 1
                 while i < n:
@@ -217,17 +218,24 @@ class ProjectDiagnosticsEngine:
         elif ext == "php":
             if shutil.which("php"):
                 try:
-                    res = subprocess.run(["php", "-l", full_path], capture_output=True, text=True, timeout=5)
+                    res = subprocess.run(
+                        ["php", "-l", full_path],
+                        capture_output=True, text=True, timeout=5,
+                        env=clean_subprocess_env(),
+                    )
                     if res.returncode != 0:
+                        raw_out = (res.stderr or res.stdout or "").strip()
                         err_line = 1
-                        m = re.search(r'on line (\d+)', res.stderr or res.stdout)
-                        if m: err_line = int(m.group(1))
+                        m = re.search(r'on line (\d+)', raw_out)
+                        if m:
+                            err_line = int(m.group(1))
+                        first_line = raw_out.splitlines()[0] if raw_out else "PHP syntax error"
                         issues.append({
                             "level": "error",
                             "category": "syntax",
                             "file": filename,
                             "line": err_line,
-                            "message": f"PHP Sentaks Hatası: {(res.stderr or res.stdout).strip().splitlines()[0]}"
+                            "message": f"PHP Sentaks Hatası: {first_line}"
                         })
                 except Exception:
                     pass
@@ -246,46 +254,89 @@ class ProjectDiagnosticsEngine:
                 })
 
         elif ext in ("c", "cpp", "cc", "h", "hpp"):
-            compiler = "gcc" if ext in ("c", "h") else "g++"
+            compiler = "gcc" if ext == "c" else "g++"
+            if ext == "h":
+                try:
+                    with open(full_path, "r", encoding="utf-8", errors="ignore") as hf:
+                        h_txt = hf.read(4096)
+                    compiler = "g++" if re.search(r'\b(class|namespace|template|std::|nullptr|iostream|vector|string)\b', h_txt) else "gcc"
+                except Exception:
+                    compiler = "gcc"
             if shutil.which(compiler):
                 try:
-                    res = subprocess.run([compiler, "-fsyntax-only", full_path], capture_output=True, text=True, timeout=5)
+                    res = subprocess.run(
+                        [compiler, "-fsyntax-only", full_path],
+                        capture_output=True, text=True, timeout=5,
+                        env=clean_subprocess_env(),
+                    )
                     if res.returncode != 0:
-                        lines = (res.stderr or "").splitlines()
+                        lines = [l for l in (res.stderr or "").splitlines() if l.strip()]
                         for line in lines[:2]:
+                            err_line = 1
+                            lm = re.search(r':(\d+):(?:\d+:)?', line)
+                            if lm:
+                                err_line = int(lm.group(1))
                             issues.append({
                                 "level": "error",
                                 "category": "syntax",
                                 "file": filename,
-                                "line": 1,
+                                "line": err_line,
                                 "message": f"C/C++ Derleme Uyarısı: {line}"
                             })
                 except Exception:
                     pass
 
-        # 4.5 JAVASCRIPT: node --check ile gerçek V8 sentaks kontrolü
+        # 4.5 JAVASCRIPT: node --check ile gerçek V8 sentaks kontrolü (ES module .js dosyaları destekli)
         elif ext in ("js", "mjs") and shutil.which("node"):
             try:
-                res = subprocess.run(["node", "--check", full_path], capture_output=True, text=True, timeout=5)
+                node_env = clean_subprocess_env()
+                res = subprocess.run(
+                    ["node", "--check", full_path],
+                    capture_output=True, text=True, timeout=5,
+                    env=node_env,
+                )
                 if res.returncode != 0:
                     err_out = (res.stderr or res.stdout or "").strip()
-                    err_line = 1
-                    m = re.search(r':(\d+)\n', err_out)
-                    if m:
-                        err_line = int(m.group(1))
-                    msg_lines = [l.strip() for l in err_out.splitlines() if "SyntaxError:" in l]
-                    msg_txt = msg_lines[0] if msg_lines else (err_out.splitlines()[-1] if err_out else "JS Syntax Error")
-                    issues.append({
-                        "level": "error",
-                        "category": "syntax",
-                        "file": filename,
-                        "line": err_line,
-                        "message": f"JavaScript Sentaks Hatası: {msg_txt}"
-                    })
+                    # Tarayıcı ES modülleri (<script type="module">) için package.json'da "type":"module"
+                    # yoksa node --check "Cannot use import statement outside a module" hatası verir;
+                    # bu durumda ES module olarak yeniden doğrula!
+                    if (
+                        "Cannot use import statement outside a module" in err_out
+                        or "Unexpected token 'export'" in err_out
+                        or "MODULE_TYPELESS_PACKAGE_JSON" in err_out
+                    ):
+                        with open(full_path, "r", encoding="utf-8", errors="replace") as jsf:
+                            js_src = jsf.read()
+                        res_esm = subprocess.run(
+                            ["node", "--input-type=module", "--check"],
+                            input=js_src,
+                            capture_output=True, text=True, timeout=5,
+                            env=node_env,
+                        )
+                        if res_esm.returncode == 0:
+                            err_out = ""
+                        else:
+                            err_out = (res_esm.stderr or res_esm.stdout or "").strip()
+
+                    # PyInstaller/host shared-lib çakışması gibi sistem hatalarını JS sentaks hatası sanma
+                    if err_out and "error while loading shared libraries" not in err_out:
+                        err_line = 1
+                        m = re.search(r':(\d+)\n', err_out)
+                        if m:
+                            err_line = int(m.group(1))
+                        msg_lines = [l.strip() for l in err_out.splitlines() if "SyntaxError:" in l]
+                        msg_txt = msg_lines[0] if msg_lines else (err_out.splitlines()[-1] if err_out else "JS Syntax Error")
+                        issues.append({
+                            "level": "error",
+                            "category": "syntax",
+                            "file": filename,
+                            "line": err_line,
+                            "message": f"JavaScript Sentaks Hatası: {msg_txt}"
+                        })
             except Exception:
                 pass
 
-        if ext in ("js", "ts", "jsx", "tsx", "c", "cpp", "ino", "rs", "go", "java") and not issues:
+        if ext in ("js", "mjs", "ts", "jsx", "tsx", "c", "cpp", "cc", "ino", "rs", "go", "java") and not issues:
             try:
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
@@ -301,8 +352,11 @@ class ProjectDiagnosticsEngine:
             return []
 
         all_issues = []
-        ignored_dirs = {".git", "venv", ".venv", "node_modules", "__pycache__", ".snapshots", "dist", "build"}
-        valid_exts = {".py", ".php", ".json", ".c", ".cpp", ".ino", ".h", ".hpp", ".js", ".ts", ".jsx", ".tsx"}
+        ignored_dirs = {".git", "venv", ".venv", "env", "node_modules", "__pycache__", ".snapshots", "dist", "build", "target"}
+        valid_exts = {
+            ".py", ".pyw", ".php", ".json", ".c", ".cpp", ".cc", ".ino",
+            ".h", ".hpp", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".rs", ".go", ".java"
+        }
 
         for root, dirs, files in os.walk(project_dir):
             dirs[:] = [d for d in dirs if d not in ignored_dirs]

@@ -1,13 +1,18 @@
+import collections
+import fcntl
 import os
 import pty
 import select
 import signal
+import subprocess
+import termios
 import re
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTextEdit, QStackedWidget, QFrame
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTextEdit, QStackedWidget, QFrame, QApplication
 )
 from PyQt6.QtCore import QSocketNotifier, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QTextCursor
+from core.env_utils import clean_subprocess_env
 from core.settings_manager import settings
 from core.i18n import i18n
 from ui.icons import get_svg_icon
@@ -19,69 +24,114 @@ class TerminalSession(QWidget):
     def __init__(self, start_dir, font_size, parent=None):
         super().__init__(parent)
         self._cleaned_up = False
+        self._recent_chunks = collections.deque(maxlen=40)
+        self.master_fd = None
+        self.proc = None
+        self.pid = 0
+        self.notifier = None
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.terminal_view = QTextEdit()
         self.terminal_view.setReadOnly(True)
+        self.terminal_view.document().setMaximumBlockCount(4000)
         layout.addWidget(self.terminal_view)
 
         self.font_size = font_size
         self.set_font_size(font_size)
 
         self.master_fd, slave_fd = pty.openpty()
-        self.pid = os.fork()
+        env = clean_subprocess_env(strip_ide_venv=True, project_dir=start_dir)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        cwd = start_dir if (start_dir and os.path.isdir(start_dir)) else os.path.expanduser("~")
 
-        if self.pid == 0:
+        def _setup_pty_child():
             os.setsid()
-            os.dup2(slave_fd, 0)
-            os.dup2(slave_fd, 1)
-            os.dup2(slave_fd, 2)
-            os.close(slave_fd)
-            os.close(self.master_fd)
-
             try:
-                os.chdir(start_dir)
-            except Exception:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
                 pass
 
-            os.environ["TERM"] = "xterm-256color"
-            os.environ["COLORTERM"] = "truecolor"
-            os.execlp("bash", "bash", "--login")
-        else:
-            os.close(slave_fd)
+        try:
+            self.proc = subprocess.Popen(
+                ["bash", "--login"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=cwd,
+                env=env,
+                close_fds=True,
+                preexec_fn=_setup_pty_child,
+            )
+            self.pid = self.proc.pid
+        finally:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+
+        if self.proc is not None:
             self.notifier = QSocketNotifier(self.master_fd, QSocketNotifier.Type.Read, self)
             self.notifier.activated.connect(self._read_output)
 
         self.terminal_view.installEventFilter(self)
 
+    def _disable_pty_stream(self):
+        try:
+            if self.notifier is not None:
+                self.notifier.setEnabled(False)
+        except Exception:
+            pass
+        if self.master_fd is not None:
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+            self.master_fd = None
+
     def cleanup(self):
         if self._cleaned_up:
             return
         self._cleaned_up = True
-        try:
-            if hasattr(self, "notifier") and self.notifier:
-                self.notifier.setEnabled(False)
-        except Exception:
-            pass
-        try:
-            if getattr(self, "master_fd", None) is not None:
-                os.close(self.master_fd)
-                self.master_fd = None
-        except OSError:
-            pass
-        try:
-            if getattr(self, "pid", 0) > 0:
-                os.killpg(self.pid, signal.SIGTERM)
-                os.waitpid(self.pid, os.WNOHANG)
-                self.pid = 0
-        except Exception:
+        self._disable_pty_stream()
+
+        proc = self.proc
+        self.proc = None
+        pid = self.pid
+        self.pid = 0
+
+        if proc is not None and proc.poll() is None:
+            own_pgid = os.getpgrp()
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != own_pgid:
+                        os.killpg(pgid, sig)
+                    else:
+                        proc.send_signal(sig)
+                except Exception:
+                    pass
             try:
-                if getattr(self, "pid", 0) > 0:
-                    os.kill(self.pid, signal.SIGTERM)
-                    os.waitpid(self.pid, os.WNOHANG)
-                    self.pid = 0
-            except Exception:
+                proc.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != own_pgid:
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    pass
+        elif pid > 0:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except OSError:
                 pass
 
     def set_font_size(self, size):
@@ -111,16 +161,35 @@ class TerminalSession(QWidget):
     def _read_output(self):
         if self._cleaned_up or self.master_fd is None:
             return
-        r, _, _ = select.select([self.master_fd], [], [], 0.02)
+        try:
+            r, _, _ = select.select([self.master_fd], [], [], 0.02)
+        except (OSError, ValueError):
+            self._disable_pty_stream()
+            return
         if self.master_fd in r:
             try:
                 data = os.read(self.master_fd, 4096)
-                if data:
-                    text = data.decode("utf-8", errors="replace")
-                    self._append_ansi(text)
-                    self._inspect_terminal_errors(text)
+                if not data:
+                    # Kabuk kapandı (exit / Ctrl+D): %100 CPU döngüsünü önlemek için notifier'ı kapat
+                    self._disable_pty_stream()
+                    if self.proc is not None:
+                        try:
+                            self.proc.poll()
+                        except Exception:
+                            pass
+                    self._append_ansi("\n[Terminal oturumu sonlandı]\n")
+                    return
+                text = data.decode("utf-8", errors="replace")
+                self._append_ansi(text)
+                self._inspect_terminal_errors(text)
             except OSError:
-                pass
+                self._disable_pty_stream()
+                if self.proc is not None:
+                    try:
+                        self.proc.poll()
+                    except Exception:
+                        pass
+                self._append_ansi("\n[Terminal oturumu sonlandı]\n")
 
     def _inspect_terminal_errors(self, text):
         error_patterns = [
@@ -135,7 +204,7 @@ class TerminalSession(QWidget):
             "FAILED:"
         ]
         if any(pat in text for pat in error_patterns):
-            recent_text = self.terminal_view.toPlainText()[-1200:]
+            recent_text = "".join(self._recent_chunks)[-1200:]
             self.error_detected.emit(recent_text)
 
     def _append_ansi(self, text):
@@ -151,6 +220,7 @@ class TerminalSession(QWidget):
         if not cleaned:
             return
 
+        self._recent_chunks.append(cleaned)
         cursor = self.terminal_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText(cleaned)
@@ -171,18 +241,50 @@ class TerminalSession(QWidget):
         if source == self.terminal_view and event.type() == event.Type.KeyPress and not self._cleaned_up and self.master_fd is not None:
             text = event.text()
             key = event.key()
+            mods = event.modifiers()
+            ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
             try:
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if ctrl and key == Qt.Key.Key_C:
+                    if shift or self.terminal_view.textCursor().hasSelection():
+                        self.terminal_view.copy()
+                        return True
+                    os.write(self.master_fd, b"\x03")
+                    return True
+                elif ctrl and key == Qt.Key.Key_V:
+                    clip = QApplication.clipboard().text()
+                    if clip:
+                        os.write(self.master_fd, clip.encode("utf-8"))
+                    return True
+                elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     os.write(self.master_fd, b"\n")
                     return True
                 elif key == Qt.Key.Key_Backspace:
-                    os.write(self.master_fd, b"\b")
-                    return True
-                elif key == Qt.Key.Key_C and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-                    os.write(self.master_fd, b"\x03")
+                    os.write(self.master_fd, b"\x7f")
                     return True
                 elif key == Qt.Key.Key_Tab:
                     os.write(self.master_fd, b"\t")
+                    return True
+                elif key == Qt.Key.Key_Up:
+                    os.write(self.master_fd, b"\x1b[A")
+                    return True
+                elif key == Qt.Key.Key_Down:
+                    os.write(self.master_fd, b"\x1b[B")
+                    return True
+                elif key == Qt.Key.Key_Right:
+                    os.write(self.master_fd, b"\x1b[C")
+                    return True
+                elif key == Qt.Key.Key_Left:
+                    os.write(self.master_fd, b"\x1b[D")
+                    return True
+                elif key == Qt.Key.Key_Home:
+                    os.write(self.master_fd, b"\x1b[H")
+                    return True
+                elif key == Qt.Key.Key_End:
+                    os.write(self.master_fd, b"\x1b[F")
+                    return True
+                elif key == Qt.Key.Key_Delete:
+                    os.write(self.master_fd, b"\x1b[3~")
                     return True
                 elif text:
                     os.write(self.master_fd, text.encode("utf-8"))
@@ -335,10 +437,13 @@ class NativeTerminalDock(QWidget):
 
     def _on_fix_terminal_clicked(self):
         if self.last_detected_error_text:
-            prompt = (
-                f"Terminalde aşağıdaki hata oluştu. İlgili dosyaları analiz edip bu hatayı çöz:\n"
-                f"```text\n{self.last_detected_error_text.strip()}\n```"
+            is_en = (i18n.current_lang == "en")
+            header = (
+                "The following error occurred in the terminal. Analyze the relevant files and fix this error:"
+                if is_en else
+                "Terminalde aşağıdaki hata oluştu. İlgili dosyaları analiz edip bu hatayı çöz:"
             )
+            prompt = f"{header}\n```text\n{self.last_detected_error_text.strip()}\n```"
             self.fix_terminal_error_requested.emit(prompt)
             self.btn_fix_terminal.hide()
 

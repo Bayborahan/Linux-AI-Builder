@@ -459,19 +459,60 @@ class LLMClient:
                 return None
 
     @staticmethod
+    def _convert_to_hybrid_messages(messages_list):
+        """Tool mesajlarını ardışık user mesajları oluşturmadan tek user bloğunda birleştirir."""
+        out = []
+        for m in messages_list:
+            role = m.get("role")
+            if role == "tool":
+                tool_line = f"[TOOL RESULT ({m.get('name')})]: {m.get('content')}"
+                if out and out[-1].get("role") == "user" and isinstance(out[-1].get("content"), str):
+                    out[-1]["content"] = out[-1]["content"] + "\n\n" + tool_line
+                else:
+                    out.append({"role": "user", "content": tool_line})
+            elif role == "assistant" and "tool_calls" in m:
+                mc = dict(m)
+                mc.pop("tool_calls", None)
+                if not mc.get("content"):
+                    mc["content"] = "Tool call executed."
+                out.append(mc)
+            else:
+                mc = dict(m)
+                if (
+                    role == "user"
+                    and out
+                    and out[-1].get("role") == "user"
+                    and isinstance(out[-1].get("content"), str)
+                    and isinstance(mc.get("content"), str)
+                ):
+                    out[-1]["content"] = out[-1]["content"] + "\n\n" + mc["content"]
+                else:
+                    out.append(mc)
+        return out
+
+    @staticmethod
     def _inject_multimodal_attachments(full_messages, attachments):
         """Eklenen metin, görsel (.png/.jpg), ses (.wav) ve video karelerini OpenAI Vision formatında mesaja ekler."""
+        import tempfile
+
+        # Eğer son mesaj bir tool çıktısıysa (Turn 2+ görsel inceleme), eski Turn-1 mesajını
+        # geriye dönük bozmak yerine sonuna yeni bir user Vision mesajı ekle.
         target_msg = None
-        for m in reversed(full_messages):
-            if m.get("role") == "user":
-                target_msg = m
-                break
+        if full_messages and full_messages[-1].get("role") == "tool":
+            target_msg = {"role": "user", "content": "Visual media retrieved by tool for inspection:"}
+            full_messages.append(target_msg)
+        else:
+            for m in reversed(full_messages):
+                if m.get("role") == "user":
+                    target_msg = m
+                    break
         if target_msg is None:
             return
 
         orig_text = str(target_msg.get("content", ""))
         text_supplements = []
         image_parts = []
+        tmp_root = os.path.realpath(tempfile.gettempdir())
 
         for att_path in attachments:
             if not att_path or not os.path.exists(att_path):
@@ -487,6 +528,12 @@ class LLMClient:
                         "image_url": {"url": data_url}
                     })
                     text_supplements.append(f"[👁️ Attached Visual Image for Vision Inspection: {fname}]")
+                # inspect_media_file tarafından /tmp içine üretilen geçici video karelerini temizle
+                try:
+                    if fname.startswith("vid_frame_") and os.path.realpath(att_path).startswith(tmp_root + os.sep):
+                        os.unlink(att_path)
+                except OSError:
+                    pass
             elif ext in (".wav", ".mp3", ".ogg"):
                 text_supplements.append(f"[🎧 Attached Audio File: {fname} ({os.path.getsize(att_path)} bytes)]")
             else:
@@ -543,21 +590,9 @@ class LLMClient:
 
         tool_mode = settings.get("tool_call_mode", "native")
         if tool_mode == "hybrid":
-            hybrid_msgs = []
-            for m in full_messages:
-                if m.get("role") == "tool":
-                    hybrid_msgs.append({"role": "user", "content": f"[TOOL RESULT ({m.get('name')})]: {m.get('content')}"})
-                elif m.get("role") == "assistant" and "tool_calls" in m:
-                    mc = dict(m)
-                    mc.pop("tool_calls", None)
-                    if not mc.get("content"):
-                        mc["content"] = "Tool call executed."
-                    hybrid_msgs.append(mc)
-                else:
-                    hybrid_msgs.append(m)
             payload = {
                 "model": model,
-                "messages": hybrid_msgs,
+                "messages": LLMClient._convert_to_hybrid_messages(full_messages),
                 "stream": True
             }
         else:
@@ -586,6 +621,7 @@ class LLMClient:
 
         yield ("status", "⏳ Model promptu okuyor & analiz ediyor...")
 
+        response = None
         try:
             response = requests.post(
                 endpoint,
@@ -598,6 +634,7 @@ class LLMClient:
             if response.status_code == 400:
                 has_multimodal = any(isinstance(m.get("content"), list) for m in payload.get("messages", []))
                 if has_multimodal:
+                    response.close()
                     payload["messages"] = LLMClient._flatten_multimodal_messages(payload["messages"])
                     response = requests.post(
                         endpoint,
@@ -607,20 +644,11 @@ class LLMClient:
                         timeout=(10, 600)
                     )
                 if response.status_code == 400 and "tools" in payload:
+                    response.close()
                     payload.pop("tools", None)
-                    fallback_msgs = []
-                    for m in LLMClient._flatten_multimodal_messages(full_messages):
-                        if m.get("role") == "tool":
-                            fallback_msgs.append({"role": "user", "content": f"[TOOL RESULT ({m.get('name')})]: {m.get('content')}"})
-                        elif m.get("role") == "assistant" and "tool_calls" in m:
-                            mc = dict(m)
-                            mc.pop("tool_calls", None)
-                            if not mc.get("content"):
-                                mc["content"] = "Tool call executed."
-                            fallback_msgs.append(mc)
-                        else:
-                            fallback_msgs.append(m)
-                    payload["messages"] = fallback_msgs
+                    payload["messages"] = LLMClient._convert_to_hybrid_messages(
+                        LLMClient._flatten_multimodal_messages(full_messages)
+                    )
                     response = requests.post(
                         endpoint,
                         headers=headers,
@@ -639,8 +667,8 @@ class LLMClient:
                     continue
 
                 line = line_bytes.decode("utf-8", errors="replace").strip()
-                if line.startswith("data: "):
-                    line = line[6:]
+                if line.startswith("data:"):
+                    line = line[5:].lstrip()
 
                 if line == "[DONE]":
                     break
@@ -709,3 +737,9 @@ class LLMClient:
             yield ("error", f"❌ Sunucuya bağlanılamadı: {endpoint}\nModel sunucunuzun (LM Studio / Ollama / vLLM) çalıştığından emin olun.")
         except Exception as e:
             yield ("error", f"İletişim Hatası: {str(e)}")
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass

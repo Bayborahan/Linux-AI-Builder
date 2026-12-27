@@ -31,7 +31,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(get_app_logo_icon())
         self.resize(1650, 960)
 
-        self.monitor = SystemMonitor()
+        self.monitor = SystemMonitor(parent=self)
         self.monitor.stats_updated.connect(self._update_ram_hud)
 
         root_widget = QWidget()
@@ -75,7 +75,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(4000, lambda: self.flyout_menu.check_for_updates(silent=True))
 
         self.quick_open_dlg = QuickOpenDialog(self)
-        self.quick_open_dlg.file_selected.connect(self.workspace.editor_tabs.open_file)
+        self.quick_open_dlg.file_selected.connect(self.workspace._on_file_opened)
         self.quick_open_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
         self.quick_open_shortcut.activated.connect(self._open_quick_open_dialog)
 
@@ -157,6 +157,7 @@ class MainWindow(QMainWindow):
     def _on_update_available(self, info):
         ver = info.get("latest_version", "")
         if ver:
+            self._latest_update_ver = ver
             self.btn_update_badge.setText(f"⬆ v{ver}")
             self.btn_update_badge.setToolTip(i18n.t("update_badge_tooltip").replace("{ver}", f"v{ver}"))
             self.btn_update_badge.show()
@@ -172,14 +173,23 @@ class MainWindow(QMainWindow):
         if not getattr(self.flyout_menu, "_latest_update_info", None):
             self.flyout_menu.check_for_updates(silent=False)
 
+    def _shutdown_background_resources(self):
+        if hasattr(self, "monitor") and self.monitor:
+            self.monitor.stop()
+        if hasattr(self, "chat_panel") and hasattr(self.chat_panel, "cleanup_workers"):
+            self.chat_panel.cleanup_workers()
+        if hasattr(self, "flyout_menu") and hasattr(self.flyout_menu, "cleanup_workers"):
+            self.flyout_menu.cleanup_workers()
+        self.workspace.native_preview.stop_preview()
+        self.workspace.terminal_dock.close_all_sessions()
+        preview_server.stop_server()
+
     def _quit_application(self):
         self._force_quit = True
         if self.tray_icon:
             self.tray_icon.hide()
         self._save_splitter_sizes()
-        self.workspace.native_preview.stop_preview()
-        self.workspace.terminal_dock.close_all_sessions()
-        preview_server.stop_server()
+        self._shutdown_background_resources()
         QApplication.instance().quit()
 
     def _open_quick_open_dialog(self):
@@ -200,13 +210,21 @@ class MainWindow(QMainWindow):
         self.workspace.editor_tabs.goto_line(file_path, line_no)
 
     def _on_inline_ai_submitted(self, file_path, selected_code, prompt):
-        clean_f = os.path.basename(file_path) if file_path else "kod"
-        ai_query = (
-            f"🎯 `{clean_f}` dosyasındaki seçili kod bloğunu incele:\n"
-            f"```text\n{selected_code.strip()}\n```\n"
-            f"İstenen Değişiklik: {prompt}\n"
-            f"Lütfen `edit_file` aracını kullanarak sadece bu kod parçasını cerrahi olarak düzenle."
-        )
+        clean_f = os.path.basename(file_path) if file_path else ("code" if i18n.current_lang == "en" else "kod")
+        if i18n.current_lang == "en":
+            ai_query = (
+                f"🎯 Inspect the selected code block in `{clean_f}`:\n"
+                f"```text\n{selected_code.strip()}\n```\n"
+                f"Requested Change: {prompt}\n"
+                f"Please use the `edit_file` tool to surgically update only this section."
+            )
+        else:
+            ai_query = (
+                f"🎯 `{clean_f}` dosyasındaki seçili kod bloğunu incele:\n"
+                f"```text\n{selected_code.strip()}\n```\n"
+                f"İstenen Değişiklik: {prompt}\n"
+                f"Lütfen `edit_file` aracını kullanarak sadece bu kod parçasını cerrahi olarak düzenle."
+            )
         self.chat_panel.txt_input.setText(ai_query)
         self.chat_panel.send_message()
 
@@ -227,13 +245,14 @@ class MainWindow(QMainWindow):
 
         if self.tray_icon:
             self.tray_icon.hide()
-        self.workspace.native_preview.stop_preview()
-        self.workspace.terminal_dock.close_all_sessions()
-        preview_server.stop_server()
+        self._shutdown_background_resources()
         super().closeEvent(event)
 
     def _on_generate_plan_requested(self):
-        prompt = "Bu projenin mevcut dosya yapısını ve kodlarını analiz ederek kapsamlı bir plan.md yol haritası dosyası oluştur ve kaydet."
+        if i18n.current_lang == "en":
+            prompt = "Analyze the current project's file structure and source code, then create and save a comprehensive `plan.md` architectural roadmap."
+        else:
+            prompt = "Bu projenin mevcut dosya yapısını ve kodlarını analiz ederek kapsamlı bir plan.md yol haritası dosyası oluştur ve kaydet."
         self.chat_panel.txt_input.setText(prompt)
         self.chat_panel.send_message()
 
@@ -245,16 +264,25 @@ class MainWindow(QMainWindow):
             pass
         self.workspace.reload_preview()
         self.btn_save.setText(f" {i18n.t('btn_saved')}")
-        from PyQt6.QtCore import QTimer
         QTimer.singleShot(1500, lambda: self.btn_save.setText(f" {i18n.t('btn_save_project')}"))
 
     def _on_undo_clicked(self):
-        snaps_dir = self.workspace.timeline_view._get_snapshots_dir()
-        if snaps_dir and os.path.exists(snaps_dir):
-            snaps = sorted([d for d in os.listdir(snaps_dir) if d.startswith("snap_")], reverse=True)
+        snaps_dir = self.workspace.timeline_view._get_snapshots_dir(create=False)
+        if snaps_dir and os.path.isdir(snaps_dir):
+            snaps = sorted(
+                [d for d in os.listdir(snaps_dir) if d.startswith("snap_") and os.path.isdir(os.path.join(snaps_dir, d))],
+                reverse=True,
+            )
             if snaps:
-                target_snap = os.path.join(snaps_dir, snaps[0])
-                self.workspace.timeline_view._restore_snapshot(target_snap)
+                # En son snapshot AI sonrası / kayıt sonrası durumsa bir önceki yedeğe (snaps[1]) dön
+                chosen = snaps[0]
+                if len(snaps) >= 2:
+                    meta0 = self.workspace.timeline_view._read_snapshot_meta(os.path.join(snaps_dir, snaps[0]), snaps[0])
+                    if meta0.get("reason_key") in ("timeline_reason_post_ai", "timeline_reason_save"):
+                        chosen = snaps[1]
+                target_snap = os.path.join(snaps_dir, chosen)
+                meta = self.workspace.timeline_view._read_snapshot_meta(target_snap, chosen)
+                self.workspace.timeline_view._restore_snapshot(target_snap, meta.get("timestamp", ""))
 
     def _on_run_clicked(self):
         p_dir = self.workspace.file_explorer.current_project_dir
@@ -266,6 +294,10 @@ class MainWindow(QMainWindow):
                 self.workspace.toggle_split_view()
             self.workspace.reload_preview()
         else:
+            if self.workspace.views_stack.currentIndex() != 0 or not self.workspace.center_widget.isVisible():
+                self.workspace.set_active_tab("code")
+                if hasattr(self, "segmented_tabs"):
+                    self.segmented_tabs.set_current_index(0)
             if not self.workspace.is_terminal_open:
                 self.workspace.toggle_terminal()
             self.workspace.terminal_dock.send_command(f"{command}\n")
@@ -276,7 +308,10 @@ class MainWindow(QMainWindow):
 
     def _on_element_inspected(self, html_snippet):
         clean_html = html_snippet.strip()[:600]
-        prompt = f"🎯 [Önizlemede Seçilen Bileşen]:\n```html\n{clean_html}\n```\nBu bileşeni incele ve şu değişikliği yap: "
+        if i18n.current_lang == "en":
+            prompt = f"🎯 [Selected Preview Element]:\n```html\n{clean_html}\n```\nInspect this component and apply the following change: "
+        else:
+            prompt = f"🎯 [Önizlemede Seçilen Bileşen]:\n```html\n{clean_html}\n```\nBu bileşeni incele ve şu değişikliği yap: "
         self.chat_panel.txt_input.setText(prompt)
         self.chat_panel.txt_input.setFocus()
         from PyQt6.QtGui import QTextCursor
@@ -294,6 +329,10 @@ class MainWindow(QMainWindow):
         self.btn_undo.setToolTip(i18n.t("tooltip_undo"))
         self.btn_run.setText(f" {i18n.t('btn_run')}")
         self.btn_save.setText(f" {i18n.t('btn_save_project')}")
+        if getattr(self, "_latest_update_ver", ""):
+            self.btn_update_badge.setToolTip(
+                i18n.t("update_badge_tooltip").replace("{ver}", f"v{self._latest_update_ver}")
+            )
 
         if self.tray_icon:
             self.tray_icon.setToolTip(i18n.t("app_title"))
@@ -312,13 +351,31 @@ class MainWindow(QMainWindow):
         term_font = settings.get("font_size_terminal", 10)
         self.workspace.terminal_dock.set_font_size(term_font)
 
-        logo_col = "#0f172a" if theme_mode == "light" else "#e2e8f0"
+        is_light = (theme_mode == "light")
+        logo_col = "#0f172a" if is_light else "#e2e8f0"
         if hasattr(self, "lbl_brand_logo"):
             self.lbl_brand_logo.setPixmap(get_app_logo_pixmap(22, color=logo_col))
         if hasattr(self, "btn_hamburger"):
             self.btn_hamburger.setIcon(get_svg_icon("menu", color=logo_col, size=18))
         if hasattr(self, "btn_toggle_sidebar"):
-            self.btn_toggle_sidebar.setIcon(get_svg_icon("sidebar", color="#475569" if theme_mode == "light" else "#94a3b8", size=17))
+            self.btn_toggle_sidebar.setIcon(get_svg_icon("sidebar", color="#475569" if is_light else "#94a3b8", size=17))
+        if hasattr(self, "header_sep"):
+            self.header_sep.setStyleSheet(f"color: {'#cbd5e1' if is_light else '#383838'};")
+        if hasattr(self, "btn_update_badge"):
+            badge_fg = "#047857" if is_light else "#4ade80"
+            badge_bg = "rgba(16, 185, 129, 0.14)" if is_light else "rgba(16, 185, 129, 0.18)"
+            self.btn_update_badge.setStyleSheet(f"""
+                QPushButton {{
+                    background: {badge_bg};
+                    color: {badge_fg};
+                    border: 1px solid #10b981;
+                    border-radius: 6px;
+                    padding: 4px 10px;
+                    font-size: 11px;
+                    font-weight: bold;
+                }}
+                QPushButton:hover {{ background: #10b981; color: #ffffff; }}
+            """)
         self.workspace.terminal_dock.update_ui_theme(theme_mode)
 
         chat_font = settings.get("font_size_chat", 13)
@@ -374,10 +431,10 @@ class MainWindow(QMainWindow):
         self.segmented_tabs.tab_changed.connect(self._on_segmented_tab_changed)
         layout.addWidget(self.segmented_tabs)
 
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("color: #383838;")
-        layout.addWidget(sep)
+        self.header_sep = QFrame()
+        self.header_sep.setFrameShape(QFrame.Shape.VLine)
+        self.header_sep.setStyleSheet("color: #383838;")
+        layout.addWidget(self.header_sep)
 
         self.btn_split = QPushButton()
         self.btn_split.setIcon(get_svg_icon("split", color="#38bdf8", size=16))

@@ -61,7 +61,7 @@ class CodeMinimap(QWidget):
         if word and len(word) >= 2 and re.match(r'^[a-zA-Z_$][a-zA-Z0-9_$]*$', word):
             raw_text = self.editor.text()
             if len(raw_text) < 100000:
-                pat = re.compile(rf'\b{re.escape(word)}\b')
+                pat = re.compile(rf'(?<![a-zA-Z0-9_$]){re.escape(word)}(?![a-zA-Z0-9_$])')
                 for idx, l_str in enumerate(raw_text.splitlines()[:3500]):
                     if pat.search(l_str):
                         self.matched_word_lines.add(idx)
@@ -131,7 +131,6 @@ class CodeMinimap(QWidget):
 
     def leaveEvent(self, event):
         self.is_hovered = False
-        self.is_dragging = False
         self.update()
         super().leaveEvent(event)
 
@@ -241,19 +240,18 @@ class CodeMinimap(QWidget):
                 clamped_w = max(2, min(bar_w, (w - 8) - actual_x))
                 painter.fillRect(actual_x, y_pos, clamped_w, self.bar_height, color_map.get(t_type, color_map["default"]))
 
-        # Monaco Viewport Slider
-        if content_h > h:
-            slider_y = int((first_vis / max_scroll_line) * (h - max(20, int((lines_screen / total_lines) * h))))
-            slider_h = max(20, int((lines_screen / total_lines) * h))
-        else:
-            slider_y = int(first_vis * self.line_pitch)
-            slider_h = max(20, int(lines_screen * self.line_pitch))
+        # Monaco Viewport Slider (gerçek görünür satır aralığına hizalı)
+        slider_h = max(20, min(h, int(lines_screen * self.line_pitch)))
+        slider_y = int((first_vis * self.line_pitch) - offset_y)
+        slider_y = max(0, min(max(0, h - slider_h), slider_y))
 
-        slider_alpha = 45 if (self.is_hovered or self.is_dragging) else 22
-        border_alpha = 110 if (self.is_hovered or self.is_dragging) else 50
+        is_light_paper = bg_col.lightness() > 128
+        slider_alpha = 42 if (self.is_hovered or self.is_dragging) else 22
+        border_alpha = 110 if (self.is_hovered or self.is_dragging) else 55
+        base_rgb = (15, 23, 42) if is_light_paper else (255, 255, 255)
 
-        painter.fillRect(QRect(1, slider_y, w - 2, slider_h), QColor(255, 255, 255, slider_alpha))
-        painter.setPen(QPen(QColor(255, 255, 255, border_alpha), 1))
+        painter.fillRect(QRect(1, slider_y, w - 2, slider_h), QColor(*base_rgb, slider_alpha))
+        painter.setPen(QPen(QColor(*base_rgb, border_alpha), 1))
         painter.drawRect(QRect(1, slider_y, w - 3, slider_h - 1))
 
         painter.end()

@@ -7,6 +7,12 @@ from PyQt6.QtCore import Qt, pyqtSignal, QPoint
 from PyQt6.QtGui import QColor
 from ui.icons import get_svg_icon
 from core.i18n import i18n
+from core.settings_manager import settings
+
+_QUICK_OPEN_IGNORED = {
+    ".git", "venv", ".venv", "env", "node_modules", "__pycache__",
+    ".snapshots", "dist", "build", "target", ".idea", ".vscode",
+}
 
 class QuickOpenDialog(QDialog):
     file_selected = pyqtSignal(str)
@@ -27,15 +33,8 @@ class QuickOpenDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
 
-        container = QWidget()
-        container.setStyleSheet("""
-            QWidget {
-                background-color: #1e1e1e;
-                border: 1px solid #38bdf8;
-                border-radius: 8px;
-            }
-        """)
-        c_layout = QVBoxLayout(container)
+        self.container = QWidget()
+        c_layout = QVBoxLayout(self.container)
         c_layout.setContentsMargins(8, 8, 8, 8)
         c_layout.setSpacing(6)
 
@@ -47,45 +46,64 @@ class QuickOpenDialog(QDialog):
 
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText(i18n.t("filter_files") or "Dosya ara (Ctrl+P)...")
-        self.txt_search.setStyleSheet("background: transparent; border: none; color: #ffffff; font-size: 13px; padding: 2px;")
         self.txt_search.textChanged.connect(self._filter_list)
         search_box.addWidget(self.txt_search, 1)
         c_layout.addLayout(search_box)
 
         self.list_widget = QListWidget()
         self.list_widget.setFixedHeight(220)
-        self.list_widget.setStyleSheet("""
-            QListWidget {
-                background: #18181b;
-                border: 1px solid #27272a;
-                border-radius: 6px;
-                color: #e2e8f0;
-                font-family: monospace;
-                font-size: 11.5px;
-            }
-            QListWidget::item {
-                padding: 6px 8px;
-                border-radius: 4px;
-            }
-            QListWidget::item:selected {
-                background-color: #2563eb;
-                color: #ffffff;
-            }
-        """)
         self.list_widget.itemClicked.connect(self._on_item_clicked)
+        self.list_widget.itemActivated.connect(self._on_item_clicked)
         c_layout.addWidget(self.list_widget)
 
-        layout.addWidget(container)
+        layout.addWidget(self.container)
+        self._apply_theme()
+
+    def _apply_theme(self):
+        is_light = (settings.get_effective_theme() == "light")
+        bg = "#ffffff" if is_light else "#1e1e1e"
+        bg_list = "#f8fafc" if is_light else "#18181b"
+        bdr_list = "#cbd5e1" if is_light else "#27272a"
+        txt = "#0f172a" if is_light else "#e2e8f0"
+        accent = "#0284c7" if is_light else "#38bdf8"
+        self.container.setStyleSheet(f"""
+            QWidget {{
+                background-color: {bg};
+                border: 1px solid {accent};
+                border-radius: 8px;
+            }}
+        """)
+        self.txt_search.setStyleSheet(f"background: transparent; border: none; color: {txt}; font-size: 13px; padding: 2px;")
+        self.list_widget.setStyleSheet(f"""
+            QListWidget {{
+                background: {bg_list};
+                border: 1px solid {bdr_list};
+                border-radius: 6px;
+                color: {txt};
+                font-family: monospace;
+                font-size: 11.5px;
+            }}
+            QListWidget::item {{
+                padding: 6px 8px;
+                border-radius: 4px;
+            }}
+            QListWidget::item:selected {{
+                background-color: #2563eb;
+                color: #ffffff;
+            }}
+        """)
 
     def show_dialog(self, project_dir, parent_window):
+        self._apply_theme()
+        self.txt_search.setPlaceholderText(i18n.t("filter_files") or "Dosya ara (Ctrl+P)...")
         self.all_files.clear()
         self.list_widget.clear()
         self.txt_search.clear()
 
         if project_dir and os.path.exists(project_dir):
             for root, dirs, files in os.walk(project_dir):
-                dirs[:] = [d for d in dirs if d not in (".git", "venv", "node_modules", "__pycache__", ".snapshots")]
-                for f in files:
+                dirs[:] = sorted(d for d in dirs if d not in _QUICK_OPEN_IGNORED)
+                for f in sorted(files):
                     full_p = os.path.join(root, f)
                     rel_p = os.path.relpath(full_p, project_dir)
                     self.all_files.append((rel_p, full_p))

@@ -3,7 +3,9 @@ import socket
 import threading
 import subprocess
 import shutil
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from core.env_utils import clean_subprocess_env
 
 PHP_ROUTER_SCRIPT = """<?php
 ini_set('display_errors', 1);
@@ -129,7 +131,8 @@ class CORSRequestHandler(SimpleHTTPRequestHandler):
             self.send_response(404, "Not Found")
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(DARK_404_TEMPLATE.encode("utf-8"))
+            if getattr(self, "command", "GET") != "HEAD":
+                self.wfile.write(DARK_404_TEMPLATE.encode("utf-8"))
             return
         super().send_error(code, message, explain)
 
@@ -179,20 +182,42 @@ class LivePreviewServer:
 
         if mode == "php":
             if shutil.which("php"):
+                router_path = os.path.join(self.project_dir, ".ide_php_router.php")
                 try:
-                    router_path = os.path.join(self.project_dir, ".ide_php_router.php")
                     with open(router_path, "w", encoding="utf-8") as rf:
                         rf.write(PHP_ROUTER_SCRIPT)
 
+                    self.port = self._find_free_port()
                     self.php_process = subprocess.Popen(
-                        ["php", "-S", f"127.0.0.1:{self.port}", "-t", self.project_dir, router_path]
+                        ["php", "-S", f"127.0.0.1:{self.port}", "-t", self.project_dir, router_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=clean_subprocess_env(),
                     )
-                    self.is_running = True
-                    return f"http://127.0.0.1:{self.port}"
+                    # PHP dahili sunucusu portu bağlayana kadar kısa süre bekle
+                    ready = False
+                    deadline = time.time() + 2.5
+                    while time.time() < deadline:
+                        if self.php_process.poll() is not None:
+                            break
+                        try:
+                            with socket.create_connection(("127.0.0.1", self.port), timeout=0.15):
+                                ready = True
+                                break
+                        except OSError:
+                            time.sleep(0.05)
+
+                    if ready and self.php_process.poll() is None:
+                        self.is_running = True
+                        return f"http://127.0.0.1:{self.port}"
+                    self.stop_server()
                 except Exception as e:
                     print("PHP başlatılamadı:", e)
+                    self.stop_server()
             else:
                 print("⚠️ Sistemde 'php' bulunamadı.")
+            # PHP başlatılamazsa statik moda temiz geçiş
+            self.current_mode = "static"
 
         server_instance = self
 
@@ -231,8 +256,16 @@ class LivePreviewServer:
 
         if self.php_process:
             try:
-                self.php_process.terminate()
-                self.php_process.wait(timeout=1)
+                if self.php_process.poll() is None:
+                    self.php_process.terminate()
+                    try:
+                        self.php_process.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        self.php_process.kill()
+                        try:
+                            self.php_process.wait(timeout=0.5)
+                        except Exception:
+                            pass
             except Exception:
                 pass
             self.php_process = None

@@ -106,7 +106,7 @@ class ProjectSearchDialog(QDialog):
         layout.addWidget(self.lbl_summary)
 
         self.list_results = QListWidget()
-        self.list_results.itemDoubleClicked.connect(self._on_item_activated)
+        self.list_results.itemClicked.connect(self._on_item_activated)
         self.list_results.itemActivated.connect(self._on_item_activated)
         layout.addWidget(self.list_results, 1)
 
@@ -160,18 +160,25 @@ class ProjectSearchDialog(QDialog):
         """)
 
     def show_dialog(self, project_dir, parent_window, initial_query=""):
+        prev_dir = self.project_dir
         self.project_dir = project_dir or ""
         self._apply_theme()
         self.txt_query.setPlaceholderText(i18n.t("global_search_placeholder"))
         self.chk_case.setToolTip(i18n.t("global_search_case"))
         self.chk_regex.setToolTip(i18n.t("global_search_regex"))
+        self._debounce.stop()
 
         if initial_query:
+            self.txt_query.blockSignals(True)
             self.txt_query.setText(initial_query)
+            self.txt_query.blockSignals(False)
             self.txt_query.selectAll()
             self._run_search()
         else:
+            if prev_dir != self.project_dir:
+                self.list_results.clear()
             self.txt_query.selectAll()
+            self._run_search()
 
         if parent_window:
             g = parent_window.geometry()
@@ -210,6 +217,8 @@ class ProjectSearchDialog(QDialog):
             self._on_item_activated(item)
 
     def _on_item_activated(self, item):
+        if not self.isVisible():
+            return
         data = item.data(Qt.ItemDataRole.UserRole)
         if data:
             full_path, line_no = data

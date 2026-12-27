@@ -15,6 +15,7 @@ from ui.icons import get_svg_icon, get_app_logo_pixmap
 from widgets.editor.scintilla_editor import QScintillaEditor, compute_intraline_diff_ranges
 from widgets.editor.minimap import CodeMinimap
 from widgets.editor.inline_prompt import InlineAIPromptBar
+from widgets.editor.themes import EDITOR_THEMES
 
 IDLE_RETURN_TIMEOUT_MS = 5000
 
@@ -84,14 +85,19 @@ class EditorTabContainer(QWidget):
         super().__init__(parent)
         self.open_files = {}
         self.file_contents = {}
+        self.disk_contents = {}
+        self.dirty_files = set()
         self.turn_original_contents = {}
         self.file_diff_state = {}  # file_path -> (red_lines, green_lines)
         self._diff_hunk_anchors = []
         self._diff_hunk_cursor = -1
+        self._last_diff_counts = (0, 0)
         self._last_streamed_text = {}
         self.active_edit_base_contents = {}
         self.current_active_path = ""
         self.current_workspace_root = ""
+        self._syncing_diff_scroll = False
+        self._is_light_theme = (settings.get_effective_theme() == "light")
 
         self.is_streaming = False
         self.streaming_file_path = ""
@@ -251,7 +257,7 @@ class EditorTabContainer(QWidget):
         self.txt_find.setFixedHeight(24)
         self.txt_find.setStyleSheet("background: #1e1e24; color: #fff; border: 1px solid #3f3f46; border-radius: 4px; padding: 2px 6px; font-size: 11px;")
         self.txt_find.returnPressed.connect(self.find_next)
-        self.txt_find.textChanged.connect(self.find_next)
+        self.txt_find.textChanged.connect(self._on_find_text_changed)
         fb_layout.addWidget(self.txt_find, 1)
 
         self.btn_f_next = QPushButton(i18n.t("find_next"))
@@ -292,6 +298,7 @@ class EditorTabContainer(QWidget):
         # 3. Satır İçi AI Düzenleyici (Ctrl + K)
         self.inline_ai_bar = InlineAIPromptBar(self)
         self.inline_ai_bar.submit_prompt.connect(self._on_inline_prompt_submitted)
+        self.inline_ai_bar.close_requested.connect(self.editor.setFocus)
         layout.addWidget(self.inline_ai_bar)
 
         # 4. Diff Banner
@@ -393,8 +400,8 @@ class EditorTabContainer(QWidget):
         r_layout.addWidget(self.diff_editor_right, 1)
         self.diff_splitter.addWidget(right_box)
 
-        self.diff_editor_left.verticalScrollBar().valueChanged.connect(self.diff_editor_right.verticalScrollBar().setValue)
-        self.diff_editor_right.verticalScrollBar().valueChanged.connect(self.diff_editor_left.verticalScrollBar().setValue)
+        self.diff_editor_left.verticalScrollBar().valueChanged.connect(self._on_diff_left_scrolled)
+        self.diff_editor_right.verticalScrollBar().valueChanged.connect(self._on_diff_right_scrolled)
 
         self.editor_stack.addWidget(self.diff_splitter)
         self.page_welcome = self._build_welcome_page()
@@ -440,6 +447,8 @@ class EditorTabContainer(QWidget):
 
         for w in (self.editor, self.diff_editor_left, self.diff_editor_right, self.tab_bar.tabBar()):
             w.installEventFilter(self)
+            if hasattr(w, "viewport") and w.viewport() is not None:
+                w.viewport().installEventFilter(self)
 
         settings.editor_theme_changed.connect(self.apply_theme_to_all)
         settings.font_sizes_changed.connect(self._on_font_sizes_changed)
@@ -542,6 +551,7 @@ class EditorTabContainer(QWidget):
 
     def update_ui_theme(self, theme_mode):
         is_light = (theme_mode == "light")
+        self._is_light_theme = is_light
         bg_bar = "#f8fafc" if is_light else "#18181b"
         bg_tab = "#e2e8f0" if is_light else "#18181b"
         bg_tab_sel = "#ffffff" if is_light else "#1e1e1e"
@@ -597,6 +607,34 @@ class EditorTabContainer(QWidget):
             self.lbl_welcome_sub.setStyleSheet(f"font-size: 12.5px; color: {txt_muted}; background: transparent; border: none; padding: 4px 6px;")
             self.lbl_welcome_shortcuts.setStyleSheet(f"font-family: monospace; font-size: 11px; color: {'#64748b' if is_light else '#71717a'}; background: transparent; border: none; padding: 4px 0;")
 
+        # Açık sekmelerdeki kapatma (×) ikonlarını tema rengiyle güncelle
+        close_col = "#475569" if is_light else "#e2e8f0"
+        tb = self.tab_bar.tabBar()
+        for i in range(tb.count()):
+            btn = tb.tabButton(i, tb.ButtonPosition.RightSide)
+            if isinstance(btn, QPushButton):
+                btn.setIcon(get_svg_icon("x", color=close_col, size=10))
+
+    def _on_diff_left_scrolled(self, val):
+        if self._syncing_diff_scroll:
+            return
+        self._syncing_diff_scroll = True
+        try:
+            sb = self.diff_editor_right.verticalScrollBar()
+            sb.setValue(min(val, sb.maximum()))
+        finally:
+            self._syncing_diff_scroll = False
+
+    def _on_diff_right_scrolled(self, val):
+        if self._syncing_diff_scroll:
+            return
+        self._syncing_diff_scroll = True
+        try:
+            sb = self.diff_editor_left.verticalScrollBar()
+            sb.setValue(min(val, sb.maximum()))
+        finally:
+            self._syncing_diff_scroll = False
+
     def toggle_find_bar(self):
         if self.find_bar.isVisible():
             self.find_bar.hide()
@@ -618,6 +656,17 @@ class EditorTabContainer(QWidget):
         if val.isdigit():
             self.goto_line(self.current_active_path, int(val))
 
+    def _on_find_text_changed(self, q):
+        if not q:
+            return
+        if self.editor.hasSelectedText():
+            l_from, c_from, _, _ = self.editor.getSelection()
+            found = self.editor.findFirst(q, False, False, False, True, True, l_from, c_from)
+        else:
+            found = self.editor.findFirst(q, False, False, False, True, True)
+        if not found:
+            self.editor.findFirst(q, False, False, False, True, True, 0, 0)
+
     def find_next(self):
         q = self.txt_find.text()
         if not q:
@@ -633,8 +682,12 @@ class EditorTabContainer(QWidget):
             return
         cur_txt = self.editor.text()
         if q in cur_txt:
-            self.editor.setText(cur_txt.replace(q, rep))
-            self.save_current_file()
+            first_vis = self.editor.firstVisibleLine()
+            self.editor.beginUndoAction()
+            self.editor.selectAll()
+            self.editor.replaceSelectedText(cur_txt.replace(q, rep))
+            self.editor.endUndoAction()
+            self.editor.SendScintilla(QsciScintilla.SCI_SETFIRSTVISIBLELINE, first_vis)
 
     def _rebuild_symbol_outline(self, code_text):
         self.cb_symbols.blockSignals(True)
@@ -678,14 +731,17 @@ class EditorTabContainer(QWidget):
         if self._programmatic_editor_update or not self.current_active_path:
             return
         current_text = self.editor.text()
-        disk_content = self.file_contents.get(self.current_active_path, "")
+        self.file_contents[self.current_active_path] = current_text
+        disk_content = self.disk_contents.get(self.current_active_path, "")
         fname = os.path.basename(self.current_active_path)
 
         if self.current_active_path in self.open_files:
             idx = self.open_files[self.current_active_path]
             if current_text != disk_content and not self.is_streaming:
+                self.dirty_files.add(self.current_active_path)
                 self.tab_bar.setTabText(idx, f"{fname} •")
             else:
+                self.dirty_files.discard(self.current_active_path)
                 self.tab_bar.setTabText(idx, fname)
 
     def _on_inline_prompt_submitted(self, prompt):
@@ -863,12 +919,14 @@ class EditorTabContainer(QWidget):
         self._diff_hunk_anchors = anchors
         if not anchors:
             self._diff_hunk_cursor = -1
+            self._last_diff_counts = (0, 0)
             self.diff_nav_box.hide()
             return
         if self._diff_hunk_cursor < 0 or self._diff_hunk_cursor >= len(anchors):
             self._diff_hunk_cursor = 0
         add_cnt = len(green_lines or [])
         del_cnt = len(red_lines or [])
+        self._last_diff_counts = (add_cnt, del_cnt)
         self.lbl_diff_stats.setText(f"+{add_cnt} -{del_cnt} · {self._diff_hunk_cursor + 1}/{len(anchors)}")
         self.diff_nav_box.show()
 
@@ -878,8 +936,8 @@ class EditorTabContainer(QWidget):
         total = len(self._diff_hunk_anchors)
         self._diff_hunk_cursor = (self._diff_hunk_cursor + step) % total
         target_line = self._diff_hunk_anchors[self._diff_hunk_cursor]
-        red_lines, green_lines = self.file_diff_state.get(self.current_active_path, ([], []))
-        self.lbl_diff_stats.setText(f"+{len(green_lines)} -{len(red_lines)} · {self._diff_hunk_cursor + 1}/{total}")
+        add_cnt, del_cnt = self._last_diff_counts
+        self.lbl_diff_stats.setText(f"+{add_cnt} -{del_cnt} · {self._diff_hunk_cursor + 1}/{total}")
         if self.editor_stack.currentIndex() == 1:
             self.diff_editor_left.center_line(target_line)
             self.diff_editor_right.center_line(target_line)
@@ -959,11 +1017,13 @@ class EditorTabContainer(QWidget):
         if self.editor_stack.currentIndex() == 1:
             self._user_switch_to_single_view()
         else:
+            if not self.current_active_path:
+                return
             self.user_preferred_single_view = False
             orig = self.turn_original_contents.get(self.current_active_path, "")
-            current_code = self.file_contents.get(self.current_active_path, self.editor.text())
-            if not orig:
-                orig = current_code
+            current_code = self.editor.text()
+            if self.current_active_path not in self.turn_original_contents:
+                orig = self.disk_contents.get(self.current_active_path, current_code)
             self.show_diff_split_view(self.current_active_path, orig, current_code)
 
     def clear_turn_baseline_for_new_run(self):
@@ -1014,22 +1074,32 @@ class EditorTabContainer(QWidget):
             self.diff_editor_right.center_line(target)
 
     def accept_diff_view(self):
+        if not self.current_active_path:
+            self.close_diff_view()
+            return
         final_code = self.diff_editor_right.text()
         self._set_editor_text_safely(self.editor, final_code)
+        self.close_diff_view()
         self.save_current_file()
         self.turn_original_contents[self.current_active_path] = final_code
         self.file_diff_state.pop(self.current_active_path, None)
         self.editor.clear_diff_markers()
-        self.close_diff_view()
+        self._update_diff_nav_ui([], [])
 
     def reject_diff_view(self):
-        orig = self.turn_original_contents.get(self.current_active_path, "")
-        if orig:
+        if not self.current_active_path:
+            self.close_diff_view()
+            return
+        if self.current_active_path in self.turn_original_contents:
+            orig = self.turn_original_contents[self.current_active_path]
             self._set_editor_text_safely(self.editor, orig)
+            self.close_diff_view()
             self.save_current_file()
+        else:
+            self.close_diff_view()
         self.file_diff_state.pop(self.current_active_path, None)
         self.editor.clear_diff_markers()
-        self.close_diff_view()
+        self._update_diff_nav_ui([], [])
 
     def close_diff_view(self):
         self.diff_banner.hide()
@@ -1040,11 +1110,17 @@ class EditorTabContainer(QWidget):
 
     def save_current_file(self):
         if self.current_active_path:
-            text = self.editor.text()
+            if self.editor_stack.currentIndex() == 1:
+                text = self.diff_editor_right.text()
+                self._set_editor_text_safely(self.editor, text)
+            else:
+                text = self.editor.text()
             self.file_contents[self.current_active_path] = text
             try:
                 with open(self.current_active_path, "w", encoding="utf-8") as f:
                     f.write(text)
+                self.disk_contents[self.current_active_path] = text
+                self.dirty_files.discard(self.current_active_path)
                 self.file_saved_signal.emit(self.current_active_path)
                 fname = os.path.basename(self.current_active_path)
                 if self.current_active_path in self.open_files:
@@ -1062,13 +1138,30 @@ class EditorTabContainer(QWidget):
                     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                         new_text = f.read()
                     self.file_contents[file_path] = new_text
+                    self.disk_contents[file_path] = new_text
+                    self.dirty_files.discard(file_path)
                     self.turn_original_contents[file_path] = new_text
                     self.file_diff_state.pop(file_path, None)
+                    if file_path in self.open_files:
+                        self.tab_bar.setTabText(self.open_files[file_path], os.path.basename(file_path))
                     if self.current_active_path == file_path:
                         self._set_editor_text_safely(self.editor, new_text)
                         self.editor.clear_diff_markers()
+                        self._update_diff_nav_ui([], [])
                 except Exception as e:
                     print("Geri yükleme sekme okuma hatası:", e)
+
+    def _on_tab_close_btn_clicked(self):
+        btn = self.sender()
+        if not btn:
+            return
+        tb = self.tab_bar.tabBar()
+        for i in range(tb.count()):
+            if tb.tabButton(i, tb.ButtonPosition.RightSide) is btn:
+                path = tb.tabData(i)
+                if path:
+                    self._close_tab_by_path(path)
+                return
 
     def _register_tab_quietly(self, file_path):
         """Kullanıcı başka bir sekmeyi incelerken yeni oluşturulan dosyayı sekme çubuğuna odak çalmadan ekler."""
@@ -1083,12 +1176,13 @@ class EditorTabContainer(QWidget):
         close_btn = QPushButton()
         close_btn.setFixedSize(16, 16)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setIcon(get_svg_icon("x", color="#e2e8f0", size=10))
+        close_col = "#475569" if self._is_light_theme else "#e2e8f0"
+        close_btn.setIcon(get_svg_icon("x", color=close_col, size=10))
         close_btn.setStyleSheet("""
             QPushButton { background: transparent; border: none; border-radius: 8px; margin-left: 4px; }
             QPushButton:hover { background-color: rgba(239, 68, 68, 0.45); }
         """)
-        close_btn.clicked.connect(lambda _, p=file_path: self._close_tab_by_path(p))
+        close_btn.clicked.connect(self._on_tab_close_btn_clicked)
         self.tab_bar.tabBar().setTabData(idx, file_path)
         self.tab_bar.tabBar().setTabButton(idx, self.tab_bar.tabBar().ButtonPosition.RightSide, close_btn)
         self.open_files[file_path] = idx
@@ -1105,15 +1199,21 @@ class EditorTabContainer(QWidget):
 
         if self.current_active_path and self.current_active_path != file_path and not self.is_streaming:
             if self.editor_stack.currentIndex() == 1:
-                self.accept_diff_view()
-            self.file_contents[self.current_active_path] = self.editor.text()
+                # Diff görünümünden başka sekmeye geçerken değişiklikleri sessizce onaylayıp diske YAZMA!
+                self.file_contents[self.current_active_path] = self.diff_editor_right.text()
+                self.close_diff_view()
+            else:
+                self.file_contents[self.current_active_path] = self.editor.text()
 
+        # Kaydedilmemiş (dirty) sekme düzenlemelerini koru; sadece temiz dosyalarda diskten tazele
         if os.path.exists(file_path) and os.path.isfile(file_path):
             try:
                 with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                     disk_text = f.read()
-                if not self.is_streaming or file_path != self.streaming_file_path or disk_text:
-                    self.file_contents[file_path] = disk_text
+                self.disk_contents[file_path] = disk_text
+                if file_path not in self.dirty_files:
+                    if not self.is_streaming or file_path != self.streaming_file_path:
+                        self.file_contents[file_path] = disk_text
                 if file_path not in self.turn_original_contents:
                     self.turn_original_contents[file_path] = disk_text
             except Exception:
@@ -1321,6 +1421,8 @@ class EditorTabContainer(QWidget):
 
         orig_code = self.turn_original_contents.get(file_path, "")
         self.file_contents[file_path] = final_code
+        self.disk_contents[file_path] = final_code
+        self.dirty_files.discard(file_path)
         self._last_streamed_text.pop(file_path, None)
         self.active_edit_base_contents.pop(file_path, None)
         if orig_code and orig_code != final_code:
@@ -1344,6 +1446,7 @@ class EditorTabContainer(QWidget):
                 self.editor.center_line(self.streaming_target_line)
 
     def set_streaming_finished(self):
+        was_mid_edit_paths = list(self.active_edit_base_contents.keys())
         self.is_streaming = False
         self.editor.set_streaming_mode(False)
         self.minimap.set_streaming_mode(False)
@@ -1353,6 +1456,20 @@ class EditorTabContainer(QWidget):
         self.idle_timer.stop()
         self.countdown_timer.stop()
         self.btn_jump_live.hide()
+
+        # Akış yarıda kesildiyse önizleme metni yerine diskteki gerçek temiz dosyayı geri yükle
+        for fp in was_mid_edit_paths:
+            if fp and os.path.isfile(fp) and fp not in self.dirty_files:
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        disk_txt = f.read()
+                    self.file_contents[fp] = disk_txt
+                    self.disk_contents[fp] = disk_txt
+                    if fp == self.current_active_path:
+                        self._set_editor_text_safely(self.editor, disk_txt)
+                except Exception:
+                    pass
+
         if self.current_active_path:
             self.lbl_filepath.setText(self.current_active_path)
             self._apply_saved_diff_markers(self.current_active_path)
@@ -1366,13 +1483,21 @@ class EditorTabContainer(QWidget):
                 self.show_diff_split_view(self.current_active_path, orig, cur)
 
     def goto_line(self, file_path, line_number):
-        if file_path and file_path != self.current_active_path:
+        if self.editor_stack.currentIndex() == 1:
+            self.close_diff_view()
+        if file_path and os.path.abspath(file_path) != self.current_active_path:
             self.open_file(file_path, user_initiated=True)
         if line_number > 0:
             target = line_number - 1
             self.editor.center_line(target)
-            self.editor.setCaretLineBackgroundColor(QColor("#1e3a8a"))
-            QTimer.singleShot(1400, lambda: self.editor.setCaretLineBackgroundColor(QColor("#262930")))
+            palette = EDITOR_THEMES.get(self.editor.current_theme, EDITOR_THEMES["vscode_dark"])
+            orig_caret_bg = palette["caret_line"]
+            flash_col = "#bae6fd" if self._is_light_theme else "#1e3a8a"
+            self.editor.setCaretLineBackgroundColor(QColor(flash_col))
+            QTimer.singleShot(
+                1400,
+                lambda c=orig_caret_bg: self.editor.setCaretLineBackgroundColor(QColor(c)),
+            )
             self.editor.setFocus()
 
     def _on_tab_changed(self, index):
@@ -1391,19 +1516,75 @@ class EditorTabContainer(QWidget):
         self._sync_open_files_from_tab_bar()
         if target_path in self.open_files:
             idx = self.open_files[target_path]
+            was_active = (target_path == self.current_active_path)
             del self.open_files[target_path]
             self.file_contents.pop(target_path, None)
+            self.disk_contents.pop(target_path, None)
+            self.dirty_files.discard(target_path)
             self.turn_original_contents.pop(target_path, None)
             self.file_diff_state.pop(target_path, None)
+            self._last_streamed_text.pop(target_path, None)
+            self.active_edit_base_contents.pop(target_path, None)
+
+            if was_active:
+                self.current_active_path = ""
+                if self.editor_stack.currentIndex() == 1:
+                    self.close_diff_view()
+
+            self.tab_bar.blockSignals(True)
             self.tab_bar.removeTab(idx)
+            self.tab_bar.blockSignals(False)
             self._sync_open_files_from_tab_bar()
 
             if self.tab_bar.count() == 0:
                 self.close_all_tabs()
-            else:
+            elif was_active:
                 new_idx = max(0, min(idx, self.tab_bar.count() - 1))
+                self.tab_bar.blockSignals(True)
                 self.tab_bar.setCurrentIndex(new_idx)
+                self.tab_bar.blockSignals(False)
                 self._on_tab_changed(new_idx)
+
+    def handle_file_deleted(self, deleted_path):
+        """Dosya gezgininden dosya veya klasör silindiğinde açık sekmeleri temizler."""
+        if not deleted_path:
+            return
+        target = os.path.abspath(deleted_path)
+        for p in list(self.open_files.keys()):
+            if p == target or p.startswith(target + os.sep):
+                self._close_tab_by_path(p)
+
+    def handle_file_renamed(self, old_path, new_path):
+        """Dosya gezgininden dosya veya klasör yeniden adlandırıldığında açık sekmeleri günceller."""
+        if not old_path or not new_path or old_path == new_path:
+            return
+        old_abs = os.path.abspath(old_path)
+        new_abs = os.path.abspath(new_path)
+        if os.path.isdir(new_abs):
+            self.remap_workspace_paths(old_abs, new_abs)
+            return
+        tb = self.tab_bar.tabBar()
+        if old_abs in self.open_files:
+            idx = self.open_files.pop(old_abs)
+            self.open_files[new_abs] = idx
+            tb.setTabData(idx, new_abs)
+            new_name = os.path.basename(new_abs)
+            suffix = " •" if old_abs in self.dirty_files else ""
+            self.tab_bar.setTabText(idx, f"{new_name}{suffix}")
+            self.tab_bar.setTabIcon(idx, self._get_file_type_icon(new_name))
+            if old_abs in self.dirty_files:
+                self.dirty_files.discard(old_abs)
+                self.dirty_files.add(new_abs)
+            for d in (
+                self.file_contents, self.disk_contents, self.turn_original_contents,
+                self.file_diff_state, self._last_streamed_text, self.active_edit_base_contents,
+            ):
+                if old_abs in d:
+                    d[new_abs] = d.pop(old_abs)
+            if self.current_active_path == old_abs:
+                self.current_active_path = new_abs
+                self.lbl_filepath.setText(new_abs)
+                self.editor.set_language_by_filename(new_name)
 
     def remap_workspace_paths(self, old_dir, new_dir):
         """initialize_project ile proje klasörü yeniden adlandırıldığında açık sekmelerin yollarını günceller."""
@@ -1425,7 +1606,15 @@ class EditorTabContainer(QWidget):
                 new_open[p] = idx
         self.open_files = new_open
 
-        for state_dict in (self.file_contents, self.turn_original_contents, self.file_diff_state):
+        self.dirty_files = {
+            os.path.join(new_dir, os.path.relpath(p, old_dir)) if p.startswith(old_dir + os.sep) else p
+            for p in self.dirty_files
+        }
+
+        for state_dict in (
+            self.file_contents, self.disk_contents, self.turn_original_contents,
+            self.file_diff_state, self._last_streamed_text, self.active_edit_base_contents,
+        ):
             updated = {}
             for p, val in list(state_dict.items()):
                 if p.startswith(old_dir + os.sep):
@@ -1446,12 +1635,23 @@ class EditorTabContainer(QWidget):
             self.streaming_file_path = os.path.join(new_dir, rel)
 
     def close_all_tabs(self):
+        self.tab_bar.blockSignals(True)
         self.tab_bar.clear()
+        self.tab_bar.blockSignals(False)
         self.open_files.clear()
         self.file_contents.clear()
+        self.disk_contents.clear()
+        self.dirty_files.clear()
         self.turn_original_contents.clear()
         self.file_diff_state.clear()
+        self._last_streamed_text.clear()
+        self.active_edit_base_contents.clear()
         self.editor.clear()
+        self.editor.clear_diff_markers()
+        self.editor.clear_diagnostics()
         self.current_active_path = ""
         self.lbl_filepath.setText(i18n.t("no_file_selected"))
+        self.lbl_lang.setText("Plain Text")
+        self._update_diff_nav_ui([], [])
+        self._rebuild_symbol_outline("")
         self.close_diff_view()

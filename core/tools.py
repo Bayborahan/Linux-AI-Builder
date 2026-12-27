@@ -1,5 +1,7 @@
+import html
 import os
 import re
+import sys
 import time
 import json
 import math
@@ -13,7 +15,17 @@ import urllib.parse
 import glob
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
+from core.env_utils import clean_subprocess_env
 from core.settings_manager import settings
+
+_WALK_IGNORED_DIRS = frozenset({
+    "venv", ".venv", "env", ".git", "__pycache__", "node_modules", "target", "build", "dist", ".snapshots"
+})
+_WALK_IGNORED_DIRS_BASIC = frozenset({
+    "venv", ".venv", "env", ".git", "__pycache__", "node_modules", ".snapshots"
+})
+_MAX_URL_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MB safety limit
+_VALID_PKG_RE = re.compile(r'^[A-Za-z0-9@._/+:-]+(?:\[[A-Za-z0-9,._-]+\])?(?:(?:==|!=|>=|<=|~=|===|>|<)[A-Za-z0-9.*+_,-]+)*$')
 
 DANGEROUS_COMMAND_PATTERNS = [
     r'\brm\s+-[a-zA-Z]*[rfR][a-zA-Z]*\s+/(?:\*|\s|$)',
@@ -28,7 +40,7 @@ DANGEROUS_COMMAND_PATTERNS = [
     r'>\s*/dev/sd[a-z]',
 ]
 
-SHELL_META_RE = re.compile(r'[;&|`$<>()\n\r]')
+SHELL_META_RE = re.compile(r'[;&|`$()\n\r]')
 
 CDN_LIBRARY_CATALOG = {
     "tailwind": '<script src="https://cdn.tailwindcss.com"></script>',
@@ -269,12 +281,14 @@ class ToolRegistry:
         target = self._resolve_path(sub_dir)
         tree = []
         for root, dirs, files in os.walk(target):
-            if any(ign in root for ign in ["venv", ".git", "__pycache__", "node_modules", "target", "build", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS)
             for f in sorted(files):
                 fp = os.path.join(root, f)
                 rel = os.path.relpath(fp, self.workspace_dir)
-                sz = os.path.getsize(fp)
+                try:
+                    sz = os.path.getsize(fp)
+                except OSError:
+                    continue
                 tree.append(f"{rel} ({sz} bytes)")
         return "\n".join(tree) if tree else "Dizin boş."
 
@@ -282,8 +296,7 @@ class ToolRegistry:
         matches = []
         pattern = re.compile(query, re.IGNORECASE) if is_regex else None
         for root, dirs, files in os.walk(self.workspace_dir):
-            if any(ign in root for ign in ["venv", ".git", "__pycache__", "node_modules", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS_BASIC)
             for fname in files:
                 fpath = os.path.join(root, fname)
                 try:
@@ -337,17 +350,25 @@ class ToolRegistry:
         except Exception as e:
             return f"Web araması hatası: {str(e)}"
 
+    @staticmethod
+    def _validate_http_url(url):
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Sadece http:// ve https:// URL'lerine izin verilir (alınan şema: '{parsed.scheme or 'boş'}').")
+        return parsed.geturl()
+
     def fetch_web_doc(self, url):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
+            safe_url = self._validate_http_url(url)
+            req = urllib.request.Request(safe_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
             with urllib.request.urlopen(req, timeout=10) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
             if "<html" in raw.lower() or "<body" in raw.lower():
                 raw = re.sub(r'<script.*?>.*?</script>', '', raw, flags=re.DOTALL | re.IGNORECASE)
                 raw = re.sub(r'<style.*?>.*?</style>', '', raw, flags=re.DOTALL | re.IGNORECASE)
                 raw = re.sub(r'<[^>]+>', ' ', raw)
                 raw = re.sub(r'\s+', ' ', raw).strip()
-            return f"✓ İçerik çekildi ({url}):\n{raw[:6000]}"
+            return f"✓ İçerik çekildi ({safe_url}):\n{raw[:6000]}"
         except Exception as e:
             return f"Hata ({url}): {str(e)}"
 
@@ -355,9 +376,12 @@ class ToolRegistry:
         full_path = self._resolve_path(save_path)
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
+            safe_url = self._validate_http_url(url)
+            req = urllib.request.Request(safe_url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
             with urllib.request.urlopen(req, timeout=15) as resp:
-                data = resp.read()
+                data = resp.read(_MAX_URL_DOWNLOAD_BYTES + 1)
+            if len(data) > _MAX_URL_DOWNLOAD_BYTES:
+                return f"Hata: '{safe_url}' izin verilen maksimum dosya boyutunu (25 MB) aşıyor."
             with open(full_path, "wb") as f:
                 f.write(data)
             rel = os.path.relpath(full_path, self.workspace_dir)
@@ -540,7 +564,7 @@ class ToolRegistry:
                     try:
                         subprocess.run(
                             ["ffmpeg", "-y", "-ss", ts, "-i", full_path, "-frames:v", "1", "-q:v", "4", out_frame],
-                            capture_output=True, timeout=5
+                            capture_output=True, timeout=5, env=clean_subprocess_env()
                         )
                         if os.path.exists(out_frame) and os.path.getsize(out_frame) > 0:
                             frames_extracted.append(out_frame)
@@ -612,7 +636,8 @@ class ToolRegistry:
         except Exception:
             pass
 
-        # 3. Çevrimdışıysa vektörel SVG kapak üret
+        # 3. Çevrimdışıysa vektörel SVG kapak üret (tarayıcı uyumu için .svg uzantısıyla kaydet)
+        safe_label = html.escape(str(query or "")[:32])
         svg_code = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
@@ -623,12 +648,13 @@ class ToolRegistry:
   </defs>
   <rect width="100%" height="100%" fill="url(#bg)"/>
   <circle cx="{width//2}" cy="{height//2}" r="{min(width, height)//3}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-opacity="0.35"/>
-  <text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#e2e8f0" font-family="sans-serif" font-size="24" font-weight="bold">{query[:32]}</text>
+  <text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#e2e8f0" font-family="sans-serif" font-size="24" font-weight="bold">{safe_label}</text>
 </svg>"""
-        with open(full_path, "w", encoding="utf-8") as f:
+        svg_path = full_path if full_path.lower().endswith(".svg") else (os.path.splitext(full_path)[0] + ".svg")
+        with open(svg_path, "w", encoding="utf-8") as f:
             f.write(svg_code)
-        rel = os.path.relpath(full_path, self.workspace_dir)
-        return f"✓ '{query}' için vektörel görsel oluşturuldu: {rel}"
+        rel = os.path.relpath(svg_path, self.workspace_dir)
+        return f"✓ '{query}' için çevrimdışı vektörel SVG görsel oluşturuldu: {rel} (HTML/CSS içinde bu .svg yolunu kullanın)"
 
     def search_and_download_sound(self, query="beep", save_path="assets/audio/sound.wav", sound_type="auto", duration_sec=1.2):
         full_path = self._resolve_path(save_path)
@@ -737,11 +763,21 @@ class ToolRegistry:
     # =========================================================================
     # 3. CANLI ÖNİZLEME DOM, KALİTE KONTROL VE OTONOM ONARIM ARAÇLARI
     # =========================================================================
+    @staticmethod
+    def _is_external_or_dynamic_link(lnk):
+        s = (lnk or "").strip()
+        if not s:
+            return True
+        if s.startswith(("//", "http:", "https:", "mailto:", "tel:", "data:", "javascript:", "blob:", "#")):
+            return True
+        if any(tok in s for tok in ("{{", "}}", "${", "<?", "%>", "<%")):
+            return True
+        return False
+
     def inspect_preview_dom(self):
         html_files = []
         for root, dirs, files in os.walk(self.workspace_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS_BASIC)
             for f in files:
                 if f.endswith((".html", ".htm", ".tsx", ".jsx", ".php")):
                     html_files.append(os.path.join(root, f))
@@ -762,7 +798,10 @@ class ToolRegistry:
                 canvases = len(re.findall(r'<(?:canvas|svg)\b', c, re.I))
                 links = re.findall(r'(?:href|src)=["\']([^"\'#?]+)["\']', c, re.I)
                 for lnk in links:
-                    if lnk.startswith(("http:", "https:", "mailto:", "tel:", "data:", "javascript:")):
+                    if self._is_external_or_dynamic_link(lnk):
+                        continue
+                    # Uzantısız SPA yollarını (örn. /about, /dashboard) dosya eksikliği sanma
+                    if "." not in os.path.basename(lnk.rstrip("/")):
                         continue
                     target_p = os.path.normpath(os.path.join(os.path.dirname(hp), lnk.lstrip("/")))
                     root_p = os.path.normpath(os.path.join(self.workspace_dir, lnk.lstrip("/")))
@@ -911,8 +950,7 @@ class ToolRegistry:
 
         all_files = []
         for root, dirs, files in os.walk(self.workspace_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS_BASIC)
             for f in files:
                 all_files.append(os.path.join(root, f))
 
@@ -943,7 +981,9 @@ class ToolRegistry:
                     if fp.endswith((".html", ".htm", ".php")):
                         links = re.findall(r'(?:href|src)=["\']([^"\'#?]+)["\']', content, re.I)
                         for lnk in links:
-                            if lnk.startswith(("http:", "https:", "mailto:", "tel:", "data:", "javascript:")):
+                            if self._is_external_or_dynamic_link(lnk):
+                                continue
+                            if "." not in os.path.basename(lnk.rstrip("/")):
                                 continue
                             t1 = os.path.normpath(os.path.join(os.path.dirname(fp), lnk.lstrip("/")))
                             t2 = os.path.normpath(os.path.join(self.workspace_dir, lnk.lstrip("/")))
@@ -967,17 +1007,16 @@ class ToolRegistry:
     def resolve_missing_assets_and_icons(self, action="fix"):
         repaired = []
         for root, dirs, files in os.walk(self.workspace_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS_BASIC)
             for f in files:
                 if f.endswith((".html", ".htm", ".css")):
                     fp = os.path.join(root, f)
                     try:
                         with open(fp, "r", encoding="utf-8", errors="replace") as fo:
                             content = fo.read()
-                        imgs = re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', content, re.I)
+                        imgs = re.findall(r'<img[^>]+src=["\']([^"\'#?]+)', content, re.I)
                         for img_src in imgs:
-                            if img_src.startswith(("http:", "https:", "data:")):
+                            if self._is_external_or_dynamic_link(img_src):
                                 continue
                             target_img = os.path.normpath(os.path.join(os.path.dirname(fp), img_src.lstrip("/")))
                             if not os.path.exists(target_img):
@@ -998,8 +1037,7 @@ class ToolRegistry:
     def audit_workspace_files(self, action="clean"):
         removed = []
         for root, dirs, files in os.walk(self.workspace_dir):
-            if any(ign in root for ign in ["venv", ".git", "node_modules", "__pycache__", ".snapshots"]):
-                continue
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS_BASIC)
             for f in files:
                 fp = os.path.join(root, f)
                 rel = os.path.relpath(fp, self.workspace_dir)
@@ -1052,6 +1090,7 @@ class ToolRegistry:
                 capture_output=True,
                 text=True,
                 cwd=self.workspace_dir,
+                env=clean_subprocess_env(strip_ide_venv=True, project_dir=self.workspace_dir),
                 timeout=timeout,
             )
             out = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
@@ -1102,7 +1141,8 @@ class ToolRegistry:
         self._emit_terminal_preview(clean_cmd)
 
         is_bg = clean_cmd.rstrip().endswith("&")
-        exec_cmd = f"nohup {clean_cmd} >/dev/null 2>&1 &" if is_bg else clean_cmd
+        bg_inner = clean_cmd.rstrip()[:-1].rstrip() if is_bg else clean_cmd
+        exec_cmd = f"nohup {bg_inner} >/dev/null 2>&1 &" if is_bg else clean_cmd
 
         try:
             res = subprocess.run(
@@ -1111,6 +1151,7 @@ class ToolRegistry:
                 capture_output=not is_bg,
                 text=True,
                 cwd=self.workspace_dir,
+                env=clean_subprocess_env(strip_ide_venv=True, project_dir=self.workspace_dir),
                 timeout=10 if is_bg else 45
             )
             if is_bg:
@@ -1123,14 +1164,32 @@ class ToolRegistry:
         except Exception as e:
             return f"Komut hatası: {str(e)}"
 
+    def _pick_pip_argv(self):
+        for cand in (
+            os.path.join(self.workspace_dir, "venv", "bin", "python"),
+            os.path.join(self.workspace_dir, ".venv", "bin", "python"),
+            os.path.join(self.workspace_dir, "env", "bin", "python"),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return [cand, "-m", "pip", "install"]
+        sys_py = shutil.which("python3")
+        if sys_py:
+            return [sys_py, "-m", "pip", "install"]
+        return ["pip", "install"]
+
     def install_package(self, package_name, manager="pip"):
         pkg = str(package_name or "").strip()
-        if not pkg or SHELL_META_RE.search(pkg):
+        if (
+            not pkg
+            or pkg.startswith("-")
+            or SHELL_META_RE.search(pkg)
+            or not _VALID_PKG_RE.match(pkg)
+        ):
             return f"Hata (Güvenlik Kalkanı): Geçersiz paket adı: '{package_name}'"
 
         mgr = (manager or "pip").lower().strip()
         if mgr == "pip":
-            argv = ["pip", "install", pkg]
+            argv = self._pick_pip_argv() + [pkg]
         elif mgr == "npm":
             argv = ["npm", "install", pkg]
         elif mgr == "cargo":
@@ -1138,7 +1197,7 @@ class ToolRegistry:
         elif mgr == "arduino":
             argv = ["arduino-cli", "lib", "install", pkg]
         else:
-            argv = ["pip", "install", pkg]
+            argv = self._pick_pip_argv() + [pkg]
 
         if not settings.get("agent_allow_pip", True):
             cmd_preview = " ".join(argv)

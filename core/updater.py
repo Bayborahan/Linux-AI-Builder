@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import requests
 from PyQt6.QtCore import QThread, pyqtSignal
+from core.env_utils import clean_subprocess_env
 
 GITHUB_OWNER = "Bayborahan"
 GITHUB_REPO = "Linux-AI-Builder"
@@ -145,16 +146,22 @@ def detect_preferred_package_format():
     """Sistemdeki kurulum tipini algılar: 'deb', 'rpm' veya 'tar.gz'."""
     is_frozen = getattr(sys, "frozen", False)
     if is_frozen:
-        if shutil.which("dpkg"):
+        if shutil.which("dpkg-query"):
             try:
-                r = subprocess.run(["dpkg", "-s", "linux-ai-builder"], capture_output=True, timeout=2)
-                if r.returncode == 0:
+                r = subprocess.run(
+                    ["dpkg-query", "-W", "-f=${Status}\n", "linux-ai-builder"],
+                    capture_output=True, text=True, timeout=2, env=clean_subprocess_env(),
+                )
+                if r.returncode == 0 and "install ok installed" in (r.stdout or ""):
                     return "deb"
             except Exception:
                 pass
         if shutil.which("rpm"):
             try:
-                r = subprocess.run(["rpm", "-q", "linux-ai-builder"], capture_output=True, timeout=2)
+                r = subprocess.run(
+                    ["rpm", "-q", "linux-ai-builder"],
+                    capture_output=True, timeout=2, env=clean_subprocess_env(),
+                )
                 if r.returncode == 0:
                     return "rpm"
             except Exception:
@@ -280,9 +287,13 @@ class UpdateInstallWorker(QThread):
 
     def run(self):
         try:
-            dl_dir = os.path.join(tempfile.gettempdir(), "linux-ai-builder-update")
-            os.makedirs(dl_dir, exist_ok=True)
-            os.chmod(dl_dir, 0o755)
+            # Çok kullanıcılı sistemlerde /tmp TOCTOU yarışını önlemek için kullanıcıya özel 0700 dizini kullan
+            dl_dir = os.path.expanduser("~/.cache/linux-ai-builder/updates")
+            os.makedirs(dl_dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(dl_dir, 0o700)
+            except OSError:
+                pass
             target_path = os.path.join(dl_dir, self.asset_name)
 
             headers = {"User-Agent": f"Linux-AI-Builder/{get_current_version()}"}
@@ -299,33 +310,60 @@ class UpdateInstallWorker(QThread):
                                 pct = min(99, int((downloaded / total) * 100))
                                 self.progress_changed.emit(pct)
 
-            os.chmod(target_path, 0o644)
+            os.chmod(target_path, 0o600)
             self.progress_changed.emit(100)
 
-            if self.checksum_url:
+            requires_checksum = bool(self.checksum_url) or self.pkg_format in ("deb", "rpm")
+            if requires_checksum:
+                if not self.checksum_url:
+                    try:
+                        os.remove(target_path)
+                    except OSError:
+                        pass
+                    self.install_finished.emit(
+                        False, "checksum_mismatch", "SHA256SUMS.txt asset missing from release."
+                    )
+                    return
+
                 self.status_changed.emit("verifying")
                 cs_resp = requests.get(self.checksum_url, headers=headers, timeout=10)
                 cs_resp.raise_for_status()
                 expected_sha = parse_sha256sums_text(cs_resp.text, self.asset_name)
-                if expected_sha:
-                    actual_sha = compute_file_sha256(target_path)
-                    if actual_sha != expected_sha:
-                        try:
-                            os.remove(target_path)
-                        except OSError:
-                            pass
-                        self.install_finished.emit(
-                            False,
-                            "checksum_mismatch",
-                            f"SHA256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)"
-                        )
-                        return
+                if not expected_sha:
+                    try:
+                        os.remove(target_path)
+                    except OSError:
+                        pass
+                    self.install_finished.emit(
+                        False, "checksum_mismatch", f"No SHA256 entry found for {self.asset_name}."
+                    )
+                    return
+
+                actual_sha = compute_file_sha256(target_path)
+                if actual_sha != expected_sha:
+                    try:
+                        os.remove(target_path)
+                    except OSError:
+                        pass
+                    self.install_finished.emit(
+                        False,
+                        "checksum_mismatch",
+                        f"SHA256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)"
+                    )
+                    return
+
+            # pkexec ile sistem paket yöneticisinin okuyabilmesi için paket doğrulandıktan sonra 0644 yap
+            if self.pkg_format in ("deb", "rpm"):
+                try:
+                    os.chmod(target_path, 0o644)
+                except OSError:
+                    pass
 
             if self.pkg_format == "deb" and shutil.which("pkexec") and shutil.which("apt-get"):
                 self.status_changed.emit("installing")
                 res = subprocess.run(
                     ["pkexec", "apt-get", "install", "-y", target_path],
-                    capture_output=True, text=True
+                    capture_output=True, text=True, env=clean_subprocess_env()
                 )
                 if res.returncode == 0:
                     self.install_finished.emit(True, "installed", target_path)
@@ -344,7 +382,7 @@ class UpdateInstallWorker(QThread):
                     cmd = ["pkexec", "zypper", "--non-interactive", "install", "--allow-unsigned-rpm", target_path]
                 else:
                     cmd = ["pkexec", "rpm", "-Uvh", target_path]
-                res = subprocess.run(cmd, capture_output=True, text=True)
+                res = subprocess.run(cmd, capture_output=True, text=True, env=clean_subprocess_env())
                 if res.returncode == 0:
                     self.install_finished.emit(True, "installed", target_path)
                 elif res.returncode in (126, 127):

@@ -8,12 +8,16 @@ except ImportError:
 class SystemMonitor(QObject):
     stats_updated = pyqtSignal(float, float, float) # used_gb, total_gb, percent
 
-    def __init__(self, interval_ms=2500):
-        super().__init__()
+    def __init__(self, interval_ms=2500, parent=None):
+        super().__init__(parent)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._check_stats)
         self.timer.start(interval_ms)
-        self._check_stats()
+        QTimer.singleShot(0, self._check_stats)
+
+    def stop(self):
+        if self.timer.isActive():
+            self.timer.stop()
 
     def _check_stats(self):
         if psutil is not None:

@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 
 class ProjectRunner:
@@ -11,7 +12,7 @@ class ProjectRunner:
         if not project_dir or not os.path.exists(project_dir):
             return "terminal", "echo '⚠️ Açık bir proje klasörü bulunamadı.'"
 
-        files = os.listdir(project_dir)
+        files = sorted(os.listdir(project_dir))
 
         # 1. Arduino / ESP32 / PlatformIO Projeleri (platformio.ini veya .ino)
         if "platformio.ini" in files:
@@ -23,10 +24,10 @@ class ProjectRunner:
         if ino_files:
             sketch = ino_files[0]
             if shutil.which("arduino-cli"):
-                return "terminal", f"arduino-cli compile --fqbn arduino:avr:uno \"{project_dir}\""
+                return "terminal", f"arduino-cli compile --fqbn arduino:avr:uno {shlex.quote(project_dir)}"
             elif shutil.which("pio"):
                 return "terminal", "pio run"
-            return "terminal", f"echo '🔌 Arduino Sketch ({sketch}) sentaks denetimi yapılıyor...' && g++ -x c++ -fsyntax-only \"{sketch}\""
+            return "terminal", f"echo '🔌 Arduino Sketch sentaks denetimi yapılıyor...' && g++ -x c++ -fsyntax-only {shlex.quote(sketch)}"
 
         # 2. Rust Projesi (Cargo.toml)
         if "Cargo.toml" in files:
@@ -38,7 +39,7 @@ class ProjectRunner:
 
         # 4. C / C++ Projesi (Makefile veya main.c / main.cpp)
         if "Makefile" in files:
-            return "terminal", "make && ./app"
+            return "terminal", "make"
         if "main.cpp" in files:
             return "terminal", "g++ main.cpp -o app && ./app"
         if "main.c" in files:
@@ -61,6 +62,6 @@ class ProjectRunner:
         # Python genel fallback
         py_files = [f for f in files if f.endswith(".py")]
         if py_files:
-            return "terminal", f"python3 {py_files[0]}"
+            return "terminal", f"python3 {shlex.quote(py_files[0])}"
 
         return "terminal", "echo '⚡ Proje çalıştırıldı: ' && ls -la"

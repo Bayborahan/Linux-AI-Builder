@@ -22,15 +22,27 @@ class SnapshotCard(QFrame):
         self.date_str = meta_info.get("timestamp", "")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-        self.setStyleSheet("""
-            SnapshotCard {
-                background: #18181b;
-                border: 1px solid #27272a;
-                border-left: 3px solid #38bdf8;
+        is_light = (settings.get_effective_theme() == "light")
+        card_bg = "#ffffff" if is_light else "#18181b"
+        card_hover = "#f8fafc" if is_light else "#1e1e24"
+        card_bdr = "#cbd5e1" if is_light else "#27272a"
+        title_fg = "#0f172a" if is_light else "#f1f5f9"
+        date_fg = "#334155" if is_light else "#cbd5e1"
+        sub_fg = "#64748b" if is_light else "#94a3b8"
+        files_bg = "#f1f5f9" if is_light else "#27272a"
+        files_fg = "#047857" if is_light else "#4ade80"
+        files_bdr = "#cbd5e1" if is_light else "#3f3f46"
+        accent = "#0284c7" if is_light else "#38bdf8"
+
+        self.setStyleSheet(f"""
+            SnapshotCard {{
+                background: {card_bg};
+                border: 1px solid {card_bdr};
+                border-left: 3px solid {accent};
                 border-radius: 8px;
                 padding: 8px;
-            }
-            SnapshotCard:hover { border-color: #38bdf8; background: #1e1e24; }
+            }}
+            SnapshotCard:hover {{ border-color: {accent}; background: {card_hover}; }}
         """)
 
         layout = QHBoxLayout(self)
@@ -39,43 +51,40 @@ class SnapshotCard(QFrame):
 
         icon_lbl = QLabel()
         icon_lbl.setFixedSize(22, 22)
-        icon_lbl.setPixmap(get_svg_icon("timeline", color="#38bdf8", size=18).pixmap(18, 18))
+        icon_lbl.setPixmap(get_svg_icon("timeline", color=accent, size=18).pixmap(18, 18))
         icon_lbl.setStyleSheet("border:none; background:transparent;")
         layout.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
         info_layout = QVBoxLayout()
         info_layout.setSpacing(4)
 
-        # Üst Satır: Sürüm #No + Tarih/Saat:Dakika:Saniye + Neden Rozeti + Dosya Sayısı/KB
         top_row = QHBoxLayout()
         top_row.setSpacing(8)
 
         title_txt = i18n.t("timeline_card_title").replace("{num}", str(milestone_num))
         title_lbl = QLabel(title_txt)
-        title_lbl.setStyleSheet("color: #f1f5f9; font-size: 13px; font-weight: bold; border:none; background:transparent;")
+        title_lbl.setStyleSheet(f"color: {title_fg}; font-size: 13px; font-weight: bold; border:none; background:transparent;")
         top_row.addWidget(title_lbl)
 
         reason_key = meta_info.get("reason_key", "timeline_reason_manual")
         reason_txt = i18n.t(reason_key)
         badge_reason = QLabel(f" {reason_txt} ")
-        badge_reason.setStyleSheet("background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: bold;")
+        badge_reason.setStyleSheet(f"background: rgba(56, 189, 248, 0.15); color: {accent}; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: bold;")
         top_row.addWidget(badge_reason)
 
         file_count = meta_info.get("file_count", 0)
         size_kb = meta_info.get("size_kb", 0.0)
         files_badge_str = i18n.t("timeline_files_count").replace("{count}", str(file_count)).replace("{kb}", str(size_kb))
         badge_files = QLabel(f"📂 {files_badge_str}")
-        badge_files.setStyleSheet("background: #27272a; color: #4ade80; border: 1px solid #3f3f46; border-radius: 4px; padding: 1px 6px; font-size: 10px; font-family: monospace;")
+        badge_files.setStyleSheet(f"background: {files_bg}; color: {files_fg}; border: 1px solid {files_bdr}; border-radius: 4px; padding: 1px 6px; font-size: 10px; font-family: monospace;")
         top_row.addWidget(badge_files)
         top_row.addStretch()
         info_layout.addLayout(top_row)
 
-        # Orta Satır: Tam Tarih + Saat:Dakika:Saniye
         date_lbl = QLabel(f"📅 {self.date_str}")
-        date_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px; font-family: monospace; font-weight: 600; border:none; background:transparent;")
+        date_lbl.setStyleSheet(f"color: {date_fg}; font-size: 11px; font-family: monospace; font-weight: 600; border:none; background:transparent;")
         info_layout.addWidget(date_lbl)
 
-        # Alt Satır: Kaydedilen Dosyaların İsim Listesi (React projesindeki gibi)
         files_list = meta_info.get("files", [])
         files_preview = ", ".join(files_list[:10])
         if len(files_list) > 10:
@@ -88,24 +97,23 @@ class SnapshotCard(QFrame):
         if sub_text:
             files_lbl = QLabel(sub_text)
             files_lbl.setWordWrap(True)
-            files_lbl.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-family: monospace; border:none; background:transparent;")
+            files_lbl.setStyleSheet(f"color: {sub_fg}; font-size: 10.5px; font-family: monospace; border:none; background:transparent;")
             info_layout.addWidget(files_lbl)
 
         layout.addLayout(info_layout, 1)
 
-        # Sağ Butonlar: Bu Sürüme Dön & Sil
         btn_box = QHBoxLayout()
         btn_box.setSpacing(6)
 
         btn_restore = QPushButton(f" {i18n.t('timeline_btn_restore')}")
-        btn_restore.setIcon(get_svg_icon("undo", color="#38bdf8", size=13))
+        btn_restore.setIcon(get_svg_icon("undo", color=accent, size=13))
         btn_restore.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_restore.setStyleSheet("""
-            QPushButton {
-                background: #1e293b; color: #38bdf8; border: 1px solid #0284c7;
+        btn_restore.setStyleSheet(f"""
+            QPushButton {{
+                background: {'#e0f2fe' if is_light else '#1e293b'}; color: {accent}; border: 1px solid #0284c7;
                 border-radius: 5px; padding: 5px 12px; font-size: 11px; font-weight: bold;
-            }
-            QPushButton:hover { background: #0284c7; color: #fff; }
+            }}
+            QPushButton:hover {{ background: #0284c7; color: #fff; }}
         """)
         btn_restore.clicked.connect(lambda: self.restore_requested.emit(self.snap_path, self.date_str))
         btn_box.addWidget(btn_restore)
@@ -115,9 +123,9 @@ class SnapshotCard(QFrame):
         btn_del.setToolTip(i18n.t("timeline_btn_delete"))
         btn_del.setIcon(get_svg_icon("trash", color="#ef4444", size=13))
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_del.setStyleSheet("""
-            QPushButton { background: #27272a; border: 1px solid #3f3f46; border-radius: 5px; }
-            QPushButton:hover { background: rgba(239, 68, 68, 0.2); border-color: #ef4444; }
+        btn_del.setStyleSheet(f"""
+            QPushButton {{ background: {files_bg}; border: 1px solid {files_bdr}; border-radius: 5px; }}
+            QPushButton:hover {{ background: rgba(239, 68, 68, 0.2); border-color: #ef4444; }}
         """)
         btn_del.clicked.connect(lambda: self.delete_requested.emit(self.snap_path))
         btn_box.addWidget(btn_del)
@@ -191,6 +199,21 @@ class TimelineViewWidget(QWidget):
         if self.current_project_dir:
             self.reload_snapshots()
 
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        accent = "#0284c7" if is_light else "#38bdf8"
+        scroll_bg = "#f8fafc" if is_light else "#0c0c0e"
+        bdr = "#cbd5e1" if is_light else "#27272a"
+        badge_bg = "#e2e8f0" if is_light else "#18181b"
+        badge_fg = "#475569" if is_light else "#94a3b8"
+        clr_bg = "#f1f5f9" if is_light else "#27272a"
+        self.title_lbl.setStyleSheet(f"color: {accent}; font-size: 13px; font-weight: bold;")
+        self.lbl_count_badge.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; border: 1px solid {bdr}; border-radius: 10px; padding: 1px 8px; font-size: 11px; font-family: monospace;")
+        self.btn_clear.setStyleSheet(f"QPushButton {{ background: {clr_bg}; color: #ef4444; border: 1px solid {bdr}; border-radius: 5px; padding: 5px 10px; font-size: 11px; }} QPushButton:hover {{ background: rgba(239, 68, 68, 0.15); }}")
+        self.scroll.setStyleSheet(f"QScrollArea {{ border: 1px solid {bdr}; border-radius: 8px; background: {scroll_bg}; }}")
+        self.container.setStyleSheet(f"background: {scroll_bg};")
+        self.reload_snapshots()
+
     def retranslate_ui(self):
         self.title_lbl.setText(i18n.t("timeline_title"))
         self.btn_take_snap.setText(f" {i18n.t('timeline_btn_snapshot')}")
@@ -200,7 +223,9 @@ class TimelineViewWidget(QWidget):
     def set_project_dir(self, p_dir):
         if p_dir and os.path.exists(p_dir):
             self.current_project_dir = os.path.abspath(p_dir)
-            self.reload_snapshots()
+        else:
+            self.current_project_dir = ""
+        self.reload_snapshots()
 
     def _ensure_project_dir(self):
         if not self.current_project_dir or not os.path.exists(self.current_project_dir):
@@ -209,16 +234,17 @@ class TimelineViewWidget(QWidget):
                 self.current_project_dir = os.path.abspath(last_p)
         return self.current_project_dir
 
-    def _get_snapshots_dir(self):
+    def _get_snapshots_dir(self, create=False):
         p_dir = self._ensure_project_dir()
         if not p_dir or not os.path.exists(p_dir):
             return None
         s_dir = os.path.join(p_dir, ".snapshots")
-        os.makedirs(s_dir, exist_ok=True)
+        if create:
+            os.makedirs(s_dir, exist_ok=True)
         return s_dir
 
     def take_snapshot(self, reason_key="timeline_reason_manual", note=""):
-        s_dir = self._get_snapshots_dir()
+        s_dir = self._get_snapshots_dir(create=True)
         if not s_dir or not os.path.exists(self.current_project_dir):
             return
 
@@ -316,9 +342,14 @@ class TimelineViewWidget(QWidget):
             if item.widget():
                 item.widget().deleteLater()
 
-        s_dir = self._get_snapshots_dir()
+        s_dir = self._get_snapshots_dir(create=False)
         if not s_dir or not os.path.exists(s_dir):
             self.lbl_count_badge.setText("0")
+            lbl = QLabel(i18n.t("timeline_empty"))
+            lbl.setWordWrap(True)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("color: #71717a; font-size: 12px; padding: 36px;")
+            self.list_layout.insertWidget(0, lbl)
             return
 
         snaps = sorted(
@@ -353,6 +384,9 @@ class TimelineViewWidget(QWidget):
     def _restore_snapshot(self, snap_path, date_str=""):
         if not os.path.exists(snap_path):
             return
+        p_dir = self._ensure_project_dir()
+        if not p_dir or not os.path.isdir(p_dir):
+            return
         msg = i18n.t("timeline_confirm_msg").replace("{date}", date_str or os.path.basename(snap_path))
         reply = QMessageBox.question(
             self, i18n.t("timeline_confirm_title"),
@@ -360,34 +394,43 @@ class TimelineViewWidget(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            p_dir = self._ensure_project_dir()
-            for item in os.listdir(p_dir):
-                if item in (".snapshots", ".git", "venv", ".venv", "node_modules"):
-                    continue
-                full_p = os.path.join(p_dir, item)
-                if os.path.isdir(full_p):
-                    shutil.rmtree(full_p, ignore_errors=True)
-                else:
-                    try:
-                        os.remove(full_p)
-                    except Exception:
-                        pass
+            preserved = {".snapshots", ".git", "venv", ".venv", "env", "node_modules", "dist", "build", "target"}
+            try:
+                for item in os.listdir(p_dir):
+                    if item in preserved:
+                        continue
+                    full_p = os.path.join(p_dir, item)
+                    if os.path.isdir(full_p):
+                        shutil.rmtree(full_p, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(full_p)
+                        except OSError:
+                            pass
 
-            for item in os.listdir(snap_path):
-                if item == ".snap_meta.json":
-                    continue
-                s = os.path.join(snap_path, item)
-                d = os.path.join(p_dir, item)
-                if os.path.isdir(s):
-                    shutil.copytree(s, d, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(s, d)
+                for item in os.listdir(snap_path):
+                    if item == ".snap_meta.json":
+                        continue
+                    s = os.path.join(snap_path, item)
+                    d = os.path.join(p_dir, item)
+                    if os.path.isdir(s):
+                        shutil.copytree(s, d, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(s, d)
 
-            self.project_restored_signal.emit()
-            QMessageBox.information(self, "OK", i18n.t("timeline_restore_success"))
+                self.project_restored_signal.emit()
+                QMessageBox.information(self, i18n.t("timeline_confirm_title"), i18n.t("timeline_restore_success"))
+            except OSError as e:
+                QMessageBox.warning(self, i18n.t("timeline_confirm_title"), str(e))
 
     def clear_snapshots(self):
-        s_dir = self._get_snapshots_dir()
+        s_dir = self._get_snapshots_dir(create=False)
         if s_dir and os.path.exists(s_dir):
-            shutil.rmtree(s_dir, ignore_errors=True)
-            self.reload_snapshots()
+            msg = i18n.t("dialog_delete_msg").replace("{name}", i18n.t("timeline_title"))
+            reply = QMessageBox.question(
+                self, i18n.t("timeline_btn_clear"), msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                shutil.rmtree(s_dir, ignore_errors=True)
+                self.reload_snapshots()

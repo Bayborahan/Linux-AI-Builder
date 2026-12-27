@@ -5,6 +5,12 @@ import time
 from PyQt6.QtWidgets import QTextEdit, QListWidget, QApplication
 from PyQt6.QtCore import Qt, pyqtSignal, QPoint
 from PyQt6.QtGui import QTextCursor
+from core.settings_manager import settings
+
+_MENTION_IGNORED_DIRS = frozenset({
+    ".git", "venv", ".venv", "env", "node_modules", "__pycache__",
+    ".snapshots", "dist", "build", "target", ".idea", ".vscode",
+})
 
 class ExpandingInputTextEdit(QTextEdit):
     submit_requested = pyqtSignal()
@@ -16,30 +22,44 @@ class ExpandingInputTextEdit(QTextEdit):
         self.setFixedHeight(38)
         self.font_size = 13
         self.setAcceptDrops(True)
-        self.setStyleSheet(f"background: transparent; border: none; color: #e2e8f0; font-size: {self.font_size}px; padding: 4px;")
         self.textChanged.connect(self._on_text_changed)
 
-        self.popup = QListWidget()
+        self.popup = QListWidget(self)
         self.popup.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
-        self.popup.setStyleSheet("""
-            QListWidget {
-                background-color: #1e1e24;
-                border: 1px solid #38bdf8;
+        self.popup.itemClicked.connect(self._on_item_selected)
+        self.popup.hide()
+        self.update_ui_theme(settings.get_effective_theme())
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        txt_col = "#0f172a" if is_light else "#e2e8f0"
+        pop_bg = "#ffffff" if is_light else "#1e1e24"
+        pop_bdr = "#0284c7" if is_light else "#38bdf8"
+        self.setStyleSheet(f"background: transparent; border: none; color: {txt_col}; font-size: {self.font_size}px; padding: 4px;")
+        self.popup.setStyleSheet(f"""
+            QListWidget {{
+                background-color: {pop_bg};
+                border: 1px solid {pop_bdr};
                 border-radius: 6px;
-                color: #e2e8f0;
+                color: {txt_col};
                 font-family: monospace;
                 font-size: 11px;
                 padding: 4px;
-            }
-            QListWidget::item { padding: 4px 8px; border-radius: 4px; }
-            QListWidget::item:selected { background-color: #2563eb; color: #fff; }
+            }}
+            QListWidget::item {{ padding: 4px 8px; border-radius: 4px; }}
+            QListWidget::item:selected {{ background-color: #2563eb; color: #fff; }}
         """)
-        self.popup.itemClicked.connect(self._on_item_selected)
-        self.popup.hide()
 
     def set_font_size(self, size):
         self.font_size = size
-        self.setStyleSheet(f"background: transparent; border: none; color: #e2e8f0; font-size: {size}px; padding: 4px;")
+        is_light = (settings.get_effective_theme() == "light")
+        txt_col = "#0f172a" if is_light else "#e2e8f0"
+        self.setStyleSheet(f"background: transparent; border: none; color: {txt_col}; font-size: {size}px; padding: 4px;")
+
+    def focusOutEvent(self, event):
+        if self.popup.isVisible() and not self.popup.hasFocus():
+            self.popup.hide()
+        super().focusOutEvent(event)
 
     def _on_text_changed(self):
         doc_height = int(self.document().size().height()) + 10
@@ -66,13 +86,16 @@ class ExpandingInputTextEdit(QTextEdit):
             return
 
         files = []
-        for root, _, fnames in os.walk(proj_dir):
-            if any(ign in root for ign in [".git", "venv", "node_modules", "__pycache__", ".snapshots"]):
-                continue
-            for f in fnames:
+        for root, dirs, fnames in os.walk(proj_dir):
+            dirs[:] = sorted(d for d in dirs if d not in _MENTION_IGNORED_DIRS)
+            for f in sorted(fnames):
                 rel = os.path.relpath(os.path.join(root, f), proj_dir)
                 if not query or query in rel.lower():
                     files.append(rel)
+                    if len(files) >= 24:
+                        break
+            if len(files) >= 24:
+                break
 
         if not files:
             self.popup.hide()
@@ -105,6 +128,9 @@ class ExpandingInputTextEdit(QTextEdit):
 
     def keyPressEvent(self, event):
         if self.popup.isVisible():
+            if event.key() == Qt.Key.Key_Escape:
+                self.popup.hide()
+                return
             if event.key() == Qt.Key.Key_Down:
                 cur = self.popup.currentRow()
                 if cur < self.popup.count() - 1:
@@ -128,7 +154,7 @@ class ExpandingInputTextEdit(QTextEdit):
                 img = clipboard.image()
                 if not img.isNull():
                     temp_dir = tempfile.gettempdir()
-                    img_path = os.path.join(temp_dir, f"mockup_{int(time.time())}.png")
+                    img_path = os.path.join(temp_dir, f"mockup_{int(time.time() * 1000)}.png")
                     img.save(img_path, "PNG")
                     self.image_pasted.emit(img_path)
                     return

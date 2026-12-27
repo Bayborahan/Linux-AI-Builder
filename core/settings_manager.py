@@ -1,12 +1,15 @@
+import copy
 import json
 import os
+import sys
+import tempfile
+import threading
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal, QThread, QLocale, Qt
 from PyQt6.QtGui import QGuiApplication
 
 CONFIG_DIR = os.path.expanduser("~/.config/ai-builder-qt6")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "settings.json")
-import sys
 _BASE_DIR = sys._MEIPASS if (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")) else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SYSTEM_PROMPT_PATH = os.path.join(_BASE_DIR, "system_prompt.txt")
 USER_SYSTEM_PROMPT_PATH = os.path.join(CONFIG_DIR, "system_prompt.txt")
@@ -32,6 +35,7 @@ PHASE 2 — ARCHITECTURAL ROADMAP (`plan.md`):
 PHASE 3 — AUTONOMOUS ASSET, FONT, IMAGE, AUDIO & LIBRARY ACQUISITION:
 - Typography: Call `download_google_font(font_name="Orbitron")` to download `.woff2` font files and CSS directly into `assets/fonts/`.
 - Visuals & Images: Never leave empty `src=""` or broken image links. Call `search_and_download_image(query="...", save_path="assets/images/...")` to fetch real images or generate custom SVG artwork directly into the project tree.
+- Multimodal Media Inspection: When analyzing existing project images, videos, or audio files, call `inspect_media_file(file_path="...")`.
 - Sound & Signals: Call `search_and_download_sound(query="...", save_path="assets/audio/...")` to synthesize or download real `.wav` audio effects (`click`, `success`, `laser`, `alarm`, `sonar`, `radio_static`, `morse_cq`).
 - Frontend Libraries & Docs: Call `add_cdn_library(library_name="...")` for Tailwind, Three.js, GSAP, Anime.js, Chart.js, FontAwesome, Lucide, Howler, or Confetti. Use `web_search` and `fetch_web_doc` when external documentation is needed.
 
@@ -162,9 +166,13 @@ class ModelScannerWorker(QThread):
                 if r.status_code == 200:
                     data = r.json()
                     if "data" in data and isinstance(data["data"], list):
-                        models = [m.get("id") for m in data["data"] if "id" in m]
+                        models = [m.get("id") for m in data["data"] if isinstance(m, dict) and m.get("id")]
                     elif "models" in data and isinstance(data["models"], list):
-                        models = [m.get("name") or m.get("model") for m in data["models"]]
+                        models = [
+                            (m.get("name") or m.get("model"))
+                            for m in data["models"]
+                            if isinstance(m, dict) and (m.get("name") or m.get("model"))
+                        ]
                     is_online = True
         except Exception:
             is_online = False
@@ -178,7 +186,8 @@ class SettingsManager(QObject):
 
     def __init__(self):
         super().__init__()
-        self.data = DEFAULT_SETTINGS.copy()
+        self._lock = threading.RLock()
+        self.data = copy.deepcopy(DEFAULT_SETTINGS)
         self.load()
 
     def load(self):
@@ -186,26 +195,47 @@ class SettingsManager(QObject):
             try:
                 with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                     saved = json.load(f)
-                    self.data.update(saved)
+                if isinstance(saved, dict):
+                    with self._lock:
+                        saved_endpoints = saved.get("endpoints")
+                        self.data.update(saved)
+                        merged_ep = copy.deepcopy(DEFAULT_SETTINGS["endpoints"])
+                        if isinstance(saved_endpoints, dict):
+                            merged_ep.update(saved_endpoints)
+                        self.data["endpoints"] = merged_ep
             except Exception:
                 pass
 
     def save(self):
         os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp_path = None
         try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2, ensure_ascii=False)
+            with self._lock:
+                snapshot = copy.deepcopy(self.data)
+            fd, tmp_path = tempfile.mkstemp(prefix="settings_", suffix=".tmp", dir=CONFIG_DIR)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(snapshot, f, indent=2, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+            tmp_path = None
             self.settings_changed.emit()
         except Exception as e:
             print("Settings save error:", e)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def get(self, key, default=None):
-        return self.data.get(key, default)
+        with self._lock:
+            return self.data.get(key, default)
 
     def set(self, key, value):
-        self.data[key] = value
+        with self._lock:
+            self.data[key] = value
         self.save()
 
     def get_effective_language(self):
@@ -233,7 +263,9 @@ class SettingsManager(QObject):
                 try:
                     with open(sp_path, "r", encoding="utf-8") as f:
                         content = f.read().strip()
-                    if content.startswith("Sen ") or "[KRİTİK ÇALIŞMA DİZİNİ" in content or "initialize_project" not in content:
+                    # Sadece eski Türkçe yerleşik promptları otomatik güncelle;
+                    # kullanıcının özel promptlarını ve hazır şablonları asla ezme!
+                    if content.startswith("Sen ") or "[KRİTİK ÇALIŞMA DİZİNİ" in content:
                         self.save_system_prompt(DEFAULT_ENGLISH_SYSTEM_PROMPT)
                         return DEFAULT_ENGLISH_SYSTEM_PROMPT
                     if content:

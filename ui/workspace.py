@@ -1,4 +1,5 @@
 import os
+import shlex
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QPushButton, QStackedWidget, QLineEdit
 )
@@ -92,6 +93,7 @@ class WorkspaceArea(QWidget):
         self.total_errors = 0
         self.is_inspecting = False
         self.current_preview_errors = []
+        self._static_syntax_issues = []
         self._preview_dirty = True
         self.is_split_view = False
         self.is_terminal_open = True
@@ -144,6 +146,8 @@ class WorkspaceArea(QWidget):
         self.editor_terminal_splitter = QSplitter(Qt.Orientation.Vertical)
         self.editor_tabs = EditorTabContainer()
         self.editor_tabs.file_saved_signal.connect(self._on_editor_file_saved)
+        self.file_explorer.file_renamed.connect(self.editor_tabs.handle_file_renamed)
+        self.file_explorer.file_deleted.connect(self.editor_tabs.handle_file_deleted)
         self.editor_terminal_splitter.addWidget(self.editor_tabs)
 
         self.terminal_dock = NativeTerminalDock()
@@ -168,6 +172,7 @@ class WorkspaceArea(QWidget):
         self.console_view = ConsoleViewWidget()
         self.console_view.fix_error_requested.connect(self.fix_error_requested.emit)
         self.console_view.jump_to_line_requested.connect(self._on_jump_to_console_line)
+        self.console_view.logs_cleared.connect(self._on_console_cleared)
         self.views_stack.addWidget(self.console_view)
 
         self.plan_view = PlanViewWidget()
@@ -198,8 +203,12 @@ class WorkspaceArea(QWidget):
 
     def retranslate_ui(self):
         self.lbl_preview_title.setText(i18n.t("preview_title"))
-        self.btn_inspect_ai.setText(f" {i18n.t('preview_inspect')}")
-        self.btn_inspect_ai.setIcon(get_svg_icon("crosshair", color="#38bdf8", size=12))
+        if self.is_inspecting:
+            self.btn_inspect_ai.setText(f" {i18n.t('preview_inspecting')}")
+            self.btn_inspect_ai.setIcon(get_svg_icon("crosshair", color="#ffffff", size=12))
+        else:
+            self.btn_inspect_ai.setText(f" {i18n.t('preview_inspect')}")
+            self.btn_inspect_ai.setIcon(get_svg_icon("crosshair", color="#38bdf8", size=12))
         self.btn_desktop.setToolTip(i18n.t("preview_device_desktop"))
         self.btn_tablet.setToolTip(i18n.t("preview_device_tablet"))
         self.btn_mobile.setToolTip(i18n.t("preview_device_mobile"))
@@ -212,6 +221,8 @@ class WorkspaceArea(QWidget):
         self.btn_ext_browser.setToolTip(i18n.t("preview_ext_browser"))
         if hasattr(self, "txt_preview_url"):
             self.txt_preview_url.setToolTip(i18n.t("preview_url_tooltip"))
+        if not self.file_explorer.current_project_dir and self.preview_mode == "web":
+            self.web_engine.setHtml(f"<h3 style='color:#888;text-align:center;margin-top:20%'>{i18n.t('preview_no_project')}</h3>")
 
     def _get_fe_width(self):
         sizes = self.workspace_splitter.sizes()
@@ -448,8 +459,16 @@ class WorkspaceArea(QWidget):
         nav_css = f"QPushButton {{ background: {btn_bg}; border: 1px solid {btn_border}; color: {muted_col}; border-radius: 4px; font-size: 10px; }} QPushButton:hover {{ color: {txt_col}; background: {btn_border}; }}"
         for nb in (self.btn_nav_back, self.btn_nav_forward, self.btn_nav_home):
             nb.setStyleSheet(nav_css)
+        if hasattr(self, "preview_stage"):
+            self.preview_stage.setStyleSheet(f"background-color: {'#e2e8f0' if is_light else '#0c0c0e'};")
         if hasattr(self, "native_preview"):
             self.native_preview.update_ui_theme(theme_mode)
+        if hasattr(self, "console_view"):
+            self.console_view.update_ui_theme(theme_mode)
+        if hasattr(self, "plan_view"):
+            self.plan_view.update_ui_theme(theme_mode)
+        if hasattr(self, "timeline_view"):
+            self.timeline_view.update_ui_theme(theme_mode)
 
     def _set_preview_toolbar_mode(self, mode):
         is_web = (mode == "web")
@@ -482,6 +501,8 @@ class WorkspaceArea(QWidget):
     def _on_preview_loaded(self, ok):
         if ok:
             self.web_engine.page().runJavaScript(INSPECTOR_JS)
+            if self.is_inspecting:
+                self.web_engine.page().runJavaScript("if (window.__toggleInspector) window.__toggleInspector(true);")
         QTimer.singleShot(700, self._broadcast_errors_if_any)
 
     def _broadcast_errors_if_any(self):
@@ -494,12 +515,12 @@ class WorkspaceArea(QWidget):
             self.btn_inspect_ai.setText(f" {i18n.t('preview_inspecting')}")
             self.btn_inspect_ai.setIcon(get_svg_icon("crosshair", color="#ffffff", size=12))
             self.btn_inspect_ai.setStyleSheet("background: #0284c7; color: #fff; font-weight: bold; border-radius: 4px; padding: 2px 8px; font-size: 11px;")
-            self.web_engine.page().runJavaScript("window.__toggleInspector(true);")
+            self.web_engine.page().runJavaScript("if (window.__toggleInspector) window.__toggleInspector(true);")
         else:
             self.btn_inspect_ai.setText(f" {i18n.t('preview_inspect')}")
             self.btn_inspect_ai.setIcon(get_svg_icon("crosshair", color="#38bdf8", size=12))
             self.btn_inspect_ai.setStyleSheet("background: #1e293b; color: #38bdf8; border: 1px solid #0284c7; border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: bold;")
-            self.web_engine.page().runJavaScript("window.__toggleInspector(false);")
+            self.web_engine.page().runJavaScript("if (window.__toggleInspector) window.__toggleInspector(false);")
 
     def _create_device_btn(self, name, tip_key, cb):
         btn = QPushButton()
@@ -530,7 +551,7 @@ class WorkspaceArea(QWidget):
             w = 1024 if self.is_landscape else 768
             self.lbl_viewport_size.setText(f"{w}px")
             self.preview_stage.layout().setContentsMargins(12, 8, 12, 8)
-            self.web_engine.setMinimumWidth(w)
+            self.web_engine.setMinimumWidth(0)
             self.web_engine.setMaximumWidth(w)
             self.web_engine.setMinimumHeight(0)
             self.web_engine.setMaximumHeight(16777215)
@@ -540,7 +561,7 @@ class WorkspaceArea(QWidget):
             w = 667 if self.is_landscape else 375
             self.lbl_viewport_size.setText(f"{w}px")
             self.preview_stage.layout().setContentsMargins(12, 8, 12, 8)
-            self.web_engine.setMinimumWidth(w)
+            self.web_engine.setMinimumWidth(0)
             self.web_engine.setMaximumWidth(w)
             self.web_engine.setMinimumHeight(0)
             self.web_engine.setMaximumHeight(16777215)
@@ -552,7 +573,7 @@ class WorkspaceArea(QWidget):
 
     def _capture_preview_to_chat(self):
         import tempfile, time
-        img_path = os.path.join(tempfile.gettempdir(), f"preview_snap_{int(time.time())}.png")
+        img_path = os.path.join(tempfile.gettempdir(), f"preview_snap_{int(time.time() * 1000)}.png")
         saved = False
         if self.preview_mode == "native" and hasattr(self, "native_preview"):
             saved = self.native_preview.capture_snapshot(img_path)
@@ -572,18 +593,25 @@ class WorkspaceArea(QWidget):
         if url.isValid() and not url.isEmpty():
             QDesktopServices.openUrl(url)
 
+    def _on_console_cleared(self):
+        self.total_errors = 0
+        self.current_preview_errors = []
+        self._static_syntax_issues = []
+        self.error_count_changed.emit(0)
+
     def _on_console_message(self, level, message, line):
         if message.startswith("__INSPECTED_ELEMENT__:"):
             snippet = message.replace("__INSPECTED_ELEMENT__:", "")
-            self._toggle_inspector_mode()
+            if self.is_inspecting:
+                self._toggle_inspector_mode()
             self.inspect_element_selected.emit(snippet)
             return
 
-        self.console_view.add_log(level, message, line)
-        if level in ("error", "warn"):
+        added = self.console_view.add_log(level, message, line)
+        if added and level in ("error", "warn"):
             self.total_errors += 1
             self.error_count_changed.emit(self.total_errors)
-            self.current_preview_errors.append(f"{message} (Satır: {line})")
+            self.current_preview_errors.append(f"{message} (Line: {line})")
 
     def _on_jump_to_console_line(self, line):
         main_win = self.window()
@@ -594,20 +622,25 @@ class WorkspaceArea(QWidget):
         active_f = self.editor_tabs.current_active_path
         if not active_f:
             proj_dir = self.file_explorer.current_project_dir
-            for f in ["script.js", "index.html", "App.tsx", "main.py"]:
-                cand = os.path.join(proj_dir, f)
-                if os.path.exists(cand):
-                    active_f = cand
-                    break
-        self.editor_tabs.goto_line(active_f, line)
+            if proj_dir and os.path.isdir(proj_dir):
+                for f in ["script.js", "index.html", "App.tsx", "main.py"]:
+                    cand = os.path.join(proj_dir, f)
+                    if os.path.exists(cand):
+                        active_f = cand
+                        break
+        if active_f:
+            self.editor_tabs.goto_line(active_f, line)
 
     def _on_editor_file_saved(self, file_path):
         issues = ProjectDiagnosticsEngine.audit_file(file_path)
+        self._static_syntax_issues = list(issues)
+        added_cnt = 0
         for iss in issues:
-            self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"])
-            self.current_preview_errors.append(f"{iss['file']} (Satır {iss['line']}): {iss['message']}")
-        if issues:
-            self.total_errors += len(issues)
+            if self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+                added_cnt += 1
+            self.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
+        if added_cnt:
+            self.total_errors += added_cnt
             self.error_count_changed.emit(self.total_errors)
 
         if file_path.endswith((".html", ".css", ".js", ".jsx", ".tsx", ".ts", ".php", ".py", ".pyw", ".c", ".cpp", ".cc", ".h", ".hpp", ".rs")):
@@ -624,10 +657,15 @@ class WorkspaceArea(QWidget):
             return
 
         self._preview_dirty = False
-        self.console_view.clear_logs()
+        self.console_view.clear_logs(emit_signal=False)
         self.current_preview_errors = []
         self.total_errors = 0
-        self.error_count_changed.emit(0)
+        # Kayıt anında yakalanan statik sentaks hatalarını önizleme yenilemesinde kaybetme
+        for iss in list(self._static_syntax_issues):
+            if self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+                self.total_errors += 1
+            self.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
+        self.error_count_changed.emit(self.total_errors)
 
         proj_dir = self.file_explorer.current_project_dir
         if proj_dir and os.path.exists(proj_dir):
@@ -705,7 +743,8 @@ class WorkspaceArea(QWidget):
         self._preview_dirty = True
         self.current_loaded_url = ""
         self._last_preview_proj_dir = ""
-        self.terminal_dock.send_command(f'cd "{project_path}" && clear\n')
+        self._static_syntax_issues = []
+        self.terminal_dock.send_command(f"cd {shlex.quote(project_path)} && clear\n")
         self.plan_view.set_project_dir(project_path)
         self.timeline_view.set_project_dir(project_path)
         self.editor_tabs.update_git_branch(project_path)
@@ -715,8 +754,14 @@ class WorkspaceArea(QWidget):
     def _on_project_closed(self):
         self.terminal_dock.send_command('cd ~ && clear\n')
         self.editor_tabs.close_all_tabs()
-        self.console_view.clear_logs()
+        self.editor_tabs.update_git_branch("")
+        self.plan_view.set_project_dir("")
+        self.timeline_view.set_project_dir("")
+        self.console_view.clear_logs(emit_signal=False)
         self.current_preview_errors = []
+        self._static_syntax_issues = []
+        self.total_errors = 0
+        self.error_count_changed.emit(0)
         self._preview_dirty = True
         self.current_loaded_url = ""
         self._last_preview_proj_dir = ""
@@ -755,6 +800,9 @@ class WorkspaceArea(QWidget):
     def toggle_split_view(self):
         self.is_split_view = not self.is_split_view
         self.views_stack.setCurrentIndex(0)
+        main_win = self.window()
+        if hasattr(main_win, "segmented_tabs"):
+            main_win.segmented_tabs.set_current_index(0)
 
         if self.is_split_view:
             self.center_widget.show()
@@ -780,4 +828,9 @@ class WorkspaceArea(QWidget):
 
     def toggle_terminal(self):
         self.is_terminal_open = not self.is_terminal_open
+        if self.is_terminal_open and (self.views_stack.currentIndex() != 0 or not self.center_widget.isVisible()):
+            self.set_active_tab("code")
+            main_win = self.window()
+            if hasattr(main_win, "segmented_tabs"):
+                main_win.segmented_tabs.set_current_index(0)
         self.terminal_dock.setVisible(self.is_terminal_open)

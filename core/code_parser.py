@@ -12,13 +12,25 @@ class HybridCodeParser:
         clean = re.sub(r'^active-project/', '', clean, flags=re.IGNORECASE)
         return clean.strip()
 
+    KNOWN_EXTENSIONLESS_FILES = {
+        "makefile", "dockerfile", "containerfile", "license", "licence", "readme",
+        "changelog", "procfile", "vagrantfile", "gemfile", "rakefile", "justfile",
+        "cmakelists.txt", ".gitignore", ".gitattributes", ".env", ".env.example",
+        ".editorconfig", ".htaccess", ".dockerignore", ".npmrc", ".eslintrc", ".prettierrc",
+    }
+
     @staticmethod
     def is_valid_completed_filename(fname):
-        if not fname or len(fname) < 3 or "\n" in fname or "\r" in fname:
+        if not fname or len(fname) < 2 or "\n" in fname or "\r" in fname:
             return False
         if " " in fname or fname.startswith("{") or fname.startswith("["):
             return False
-        return bool(re.search(r'\.[a-zA-Z0-9_-]{1,8}$', fname))
+        base = fname.rsplit("/", 1)[-1].lower()
+        if base in HybridCodeParser.KNOWN_EXTENSIONLESS_FILES:
+            return True
+        if base.startswith(".") and len(base) >= 3 and re.match(r'^\.[a-zA-Z0-9._-]+$', base):
+            return True
+        return bool(re.search(r'\.[a-zA-Z0-9_-]{1,12}$', base))
 
     @staticmethod
     def strip_line_numbers(code_str):
@@ -55,32 +67,52 @@ class HybridCodeParser:
         if s_stripped and s_stripped in c_norm:
             return c_norm.replace(s_stripped, r_norm.strip(), 1)
 
-        s_lines = [l.strip() for l in s_norm.splitlines() if l.strip()]
-        if not s_lines:
+        s_raw_lines = s_norm.splitlines()
+        s_stripped_lines = [l.strip() for l in s_raw_lines]
+        if not any(s_stripped_lines):
             return content
 
         c_lines = c_norm.splitlines()
         start_idx = -1
-        for i, cl in enumerate(c_lines):
-            if cl.strip() == s_lines[0]:
-                match = True
-                for j in range(len(s_lines)):
-                    if i + j >= len(c_lines) or c_lines[i + j].strip() != s_lines[j]:
-                        match = False
-                        break
-                if match:
-                    start_idx = i
-                    break
+        end_idx = -1
 
+        # 1. Birebir satır sayısıyla boşluk-duyarsız eşleşme (boş satırları korur)
+        n_s = len(s_stripped_lines)
+        for i in range(len(c_lines) - n_s + 1):
+            if all(c_lines[i + j].strip() == s_stripped_lines[j] for j in range(n_s)):
+                start_idx = i
+                end_idx = i + n_s
+                break
+
+        # 2. Boş satır farklarını tolere eden boş olmayan satır dizisi eşleşmesi
         if start_idx == -1:
-            # İlk satır ve son satır eşleşmesi ile esnek blok yakalama
-            for i, cl in enumerate(c_lines):
-                if s_lines[0] in cl.strip():
-                    start_idx = i
+            non_empty_s = [l for l in s_stripped_lines if l]
+            non_empty_c = [(idx, cl.strip()) for idx, cl in enumerate(c_lines) if cl.strip()]
+            n_ne = len(non_empty_s)
+            for pos in range(len(non_empty_c) - n_ne + 1):
+                if all(non_empty_c[pos + j][1] == non_empty_s[j] for j in range(n_ne)):
+                    start_idx = non_empty_c[pos][0]
+                    end_idx = non_empty_c[pos + n_ne - 1][0] + 1
                     break
 
-        if start_idx != -1:
-            end_idx = min(len(c_lines), start_idx + len(s_lines))
+        # 3. Esnek blok yakalama: YALNIZCA ilk VE son boş olmayan satırlar makul aralıkta eşleşirse
+        if start_idx == -1:
+            non_empty_s = [l for l in s_stripped_lines if l]
+            if len(non_empty_s) >= 2:
+                first_s, last_s = non_empty_s[0], non_empty_s[-1]
+                max_span = max(len(s_raw_lines) + 8, int(len(s_raw_lines) * 1.5))
+                for i, cl in enumerate(c_lines):
+                    if cl.strip() == first_s:
+                        search_limit = min(len(c_lines), i + max_span)
+                        for k in range(i + 1, search_limit):
+                            if c_lines[k].strip() == last_s:
+                                start_idx = i
+                                end_idx = k + 1
+                                break
+                        if start_idx != -1:
+                            break
+
+        if start_idx != -1 and end_idx > start_idx:
             before = c_lines[:start_idx]
             after = c_lines[end_idx:]
             rep_lines = r_norm.splitlines()
@@ -189,13 +221,10 @@ class HybridCodeParser:
 
     @staticmethod
     def extract_xml_param(raw_str, param_name):
-        pattern = rf'<(?:parameter|param|arg)[^>]*?(?:name=[\'"]?)?{re.escape(param_name)}[\'"]?>\s?(.*?)(?:</(?:parameter|param|arg)>|</function>|</tool_call>|$)'
+        pattern = rf'<(?:parameter|param|arg)[^>]*?(?:name=[\'"]?)?{re.escape(param_name)}[\'"]?>(?:\r?\n)?(.*?)(?:</(?:parameter|param|arg)>|</function>|</tool_call>|$)'
         m = re.search(pattern, raw_str, re.DOTALL | re.IGNORECASE)
         if m:
-            val = m.group(1)
-            if val.startswith("\n"):
-                val = val[1:]
-            return val
+            return m.group(1)
         return None
 
     @staticmethod
@@ -486,7 +515,18 @@ class HybridCodeParser:
         s = re.sub(r'<function\b.*?(?:</function>|$)', '', s, flags=re.DOTALL | re.IGNORECASE)
         s = re.sub(r'<CODE_EDIT\b.*?(?:</CODE_EDIT>|$)', '', s, flags=re.DOTALL | re.IGNORECASE)
         s = re.sub(r'```.*?(?:```|$)', '', s, flags=re.DOTALL)
-        # Akış sonunda henüz birkaç harfi yazılmış kısmi etiket başlangıçlarını temizle
-        s = re.sub(r'(?:\[[T]?[O]?[O]?[L]?[^\]]*|<[t]?[o]?[o]?[l]?[^>]*|<[f]?[u]?[n]?[c]?[^>]*|<[C]?[O]?[D]?[E]?[^>]*|`{1,3}\w*)\s*$', '', s)
+        # Akış sonunda henüz tamamlanmamış kısmi etiket başlangıçlarını temizle
+        # (Normal metin içindeki '< 10' gibi ifadeleri asla kesmez)
+        s = re.sub(
+            r'(?:'
+            r'\[(?:T|TO|TOO|TOOL(?::[^\]]*)?)'
+            r'|<(?:t|to|too|tool|tool_|tool_c|tool_ca|tool_cal|tool_call\b[^>]*)'
+            r'|<(?:f|fu|fun|func|funct|functi|functio|function\b[^>]*)'
+            r'|<(?:C|CO|COD|CODE|CODE_|CODE_E|CODE_ED|CODE_EDI|CODE_EDIT\b[^>]*)'
+            r'|`{1,3}\w*'
+            r')\s*$',
+            '',
+            s,
+        )
         s = re.sub(r'\n{3,}', '\n\n', s)
         return s.strip()

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import time
 import re
@@ -10,6 +11,38 @@ from core.tools import ToolRegistry
 from core.llm_client import LLMClient
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
+
+ALLOWED_AGENT_TOOLS = frozenset({
+    "initialize_project",
+    "create_file",
+    "read_file",
+    "edit_file",
+    "delete_file",
+    "rename_file",
+    "copy_file",
+    "list_files",
+    "search_code",
+    "check_internet_connection",
+    "web_search",
+    "fetch_web_doc",
+    "download_file_from_url",
+    "download_google_font",
+    "inspect_media_file",
+    "search_and_download_image",
+    "search_and_download_sound",
+    "add_cdn_library",
+    "inspect_preview_dom",
+    "simulate_ui_interaction",
+    "check_errors",
+    "verify_project_completeness",
+    "resolve_missing_assets_and_icons",
+    "audit_workspace_files",
+    "get_system_compilers",
+    "git_operation",
+    "execute_command",
+    "install_package",
+    "run_syntax_check",
+})
 
 
 class AutonomousAgentWorker(QThread):
@@ -30,6 +63,7 @@ class AutonomousAgentWorker(QThread):
     file_modified_signal = pyqtSignal(str)
     command_confirm_requested = pyqtSignal(str, str, str)
     preview_js_requested = pyqtSignal(str, str)
+    terminal_command_requested = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
     agent_finished = pyqtSignal()
 
@@ -46,14 +80,20 @@ class AutonomousAgentWorker(QThread):
         self._confirm_results = {}
         self._preview_events = {}
         self._preview_results = {}
+        effective_term_cb = terminal_callback if terminal_callback is not None else (
+            self._emit_terminal_command if enable_ui_bridges else None
+        )
         self.registry = ToolRegistry(
             workspace_dir=self.workspace_dir,
-            terminal_callback=terminal_callback,
+            terminal_callback=effective_term_cb,
             workspace_changed_callback=self._on_workspace_dir_changed,
             command_confirm_callback=self._request_command_confirmation if enable_ui_bridges else None,
             preview_js_callback=self._request_preview_js if enable_ui_bridges else None,
         )
         self.is_aborted = False
+
+    def _emit_terminal_command(self, cmd_str):
+        self.terminal_command_requested.emit(str(cmd_str))
 
     def _on_workspace_dir_changed(self, old_dir, new_dir):
         self.workspace_dir = os.path.abspath(new_dir)
@@ -272,6 +312,8 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
     def _format_action_title(self, tool_name, args):
         fpath = (
             args.get("file_path")
+            or args.get("path")
+            or args.get("filename")
             or args.get("save_path")
             or args.get("target_path")
             or args.get("old_path")
@@ -595,7 +637,8 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
             completed_native_tool_calls = []
             focused_edit_file = None
             displayed_lines_per_file = {}
-            pre_executed_init_ids = set()
+            stream_frames_per_file = {}
+            pre_executed_init_results = {}
             thought_step_id = f"stage_thought_{current_turn}"
 
             turn_attachments = list(self.attachments) if current_turn == 1 else []
@@ -619,6 +662,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                 if not turn_first_token and event_type in ("thought", "chunk", "tool_delta", "tool_call_completed"):
                     turn_first_token = True
                     stop_heartbeat.set()
+                    hb_thread.join(timeout=0.5)
                     ttft_sec = round(time.time() - prefill_start, 1)
                     self.stage_updated.emit(
                         llm_step_id, "llm",
@@ -657,20 +701,24 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     tool_name, arg_chunk, full_args, tc_idx = payload
 
                     # Eğer initialize_project akıyorsa ve argümanları tamamlandıysa klasörü anında hazırla
-                    if tool_name == "initialize_project" and tc_idx not in pre_executed_init_ids:
+                    if tool_name == "initialize_project" and tc_idx not in pre_executed_init_results:
                         p_name = HybridCodeParser.extract_partial_json_string(full_args, "project_name")
                         p_type = HybridCodeParser.extract_partial_json_string(full_args, "project_type")
+                        p_title = HybridCodeParser.extract_partial_json_string(full_args, "title")
                         if p_name and p_type and full_args.rstrip().endswith("}"):
-                            pre_executed_init_ids.add(tc_idx)
                             init_args = {"project_name": p_name, "project_type": p_type}
+                            if p_title:
+                                init_args["title"] = p_title
                             h_title, _ = self._format_action_title("initialize_project", init_args)
                             step_key = f"action_{current_turn}_initialize_project_{tc_idx}"
                             self.stage_updated.emit(step_key, "tool", h_title, i18n.t("tool_executing"), "running", "")
-                            self._execute_tool("initialize_project", init_args)
+                            init_res = self._execute_tool("initialize_project", init_args)
+                            pre_executed_init_results[tc_idx] = init_res
+                            init_ok = not str(init_res).startswith(("Hata:", "Error:"))
                             self.stage_updated.emit(
                                 step_key, "tool", h_title,
-                                i18n.t("tool_init_proj_ok").replace("{path}", os.path.basename(self.workspace_dir)),
-                                "completed", ""
+                                i18n.t("tool_init_proj_ok").replace("{path}", os.path.basename(self.workspace_dir)) if init_ok else str(init_res)[:80],
+                                "completed" if init_ok else "failed", ""
                             )
 
                     target_fp = (
@@ -697,26 +745,35 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                         norm_fp = HybridCodeParser.normalize_path(target_fp)
                         if HybridCodeParser.is_valid_completed_filename(norm_fp):
                             now = time.time()
-                            step_key = f"action_{current_turn}_{tool_name}_{norm_fp}"
+                            step_key = f"action_{current_turn}_{tool_name}_{tc_idx}_{norm_fp}"
                             stream_key_create = f"create_{tc_idx}_{norm_fp}"
                             stream_key_edit = f"edit_{tc_idx}_{norm_fp}"
 
                             if tool_name == "create_file":
-                                if (tc_idx, norm_fp) != live_streaming_file:
-                                    live_streaming_file = (tc_idx, norm_fp)
-                                    self.file_creation_started.emit(norm_fp)
-                                    h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
-                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
-                                    self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
+                                partial_code = (
+                                    HybridCodeParser.extract_partial_json_string(full_args, "content")
+                                    or HybridCodeParser.extract_partial_json_string(full_args, "code")
+                                )
+                                prev_l = displayed_lines_per_file.get(stream_key_create, 0)
+                                total_l = (partial_code.count("\n") + (1 if partial_code else 0)) if partial_code is not None else 0
 
-                                partial_code = HybridCodeParser.extract_partial_json_string(full_args, "content")
-                                if partial_code is not None:
-                                    total_l = partial_code.count("\n") + (1 if partial_code else 0)
-                                    prev_l = displayed_lines_per_file.get(stream_key_create, 0)
-                                    # Sunucu gerçekten token akıtıyorsa (tek parça devasa dump değilse) canlı yaz
-                                    if len(arg_chunk) < 400 and total_l >= prev_l and (now - last_live_emit_time >= 0.045):
+                                # Eğer content alfabetik sıradan dolayı file_path'ten önce gelip tek parça
+                                # biriktiyse (prev_l == 0 ve total_l > 6), tek karede boşaltma;
+                                # _paced_stream_create_file'ın satır satır canlı yazmasına bırak!
+                                is_buffered_dump = (prev_l == 0 and total_l > 6) or (len(arg_chunk) >= 400)
+
+                                if not is_buffered_dump:
+                                    if (tc_idx, norm_fp) != live_streaming_file:
+                                        live_streaming_file = (tc_idx, norm_fp)
+                                        self.file_creation_started.emit(norm_fp)
+                                        h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
+                                        self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                        self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
+
+                                    if partial_code is not None and total_l >= prev_l and (now - last_live_emit_time >= 0.045):
                                         last_live_emit_time = now
                                         displayed_lines_per_file[stream_key_create] = total_l
+                                        stream_frames_per_file[stream_key_create] = stream_frames_per_file.get(stream_key_create, 0) + 1
                                         h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
                                         self.stage_updated.emit(
                                             step_key, "tool", h_title,
@@ -729,20 +786,22 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                                 search_str = HybridCodeParser.extract_partial_json_string(full_args, "search_string")
                                 replace_str = HybridCodeParser.extract_partial_json_string(full_args, "replace_string")
                                 h_title, _ = self._format_action_title(tool_name, {"file_path": norm_fp})
+                                prev_r = displayed_lines_per_file.get(stream_key_edit, 0)
+                                total_r = (replace_str.count("\n") + (1 if replace_str else 0)) if replace_str is not None else 0
+                                is_buffered_edit = (prev_r == 0 and total_r > 5) or (len(arg_chunk) >= 350)
 
-                                if search_str and (tc_idx, norm_fp) != focused_edit_file:
-                                    focused_edit_file = (tc_idx, norm_fp)
-                                    live_streaming_file = (tc_idx, norm_fp)
-                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
-                                    self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
-                                    self.live_edit_started_signal.emit(norm_fp, search_str)
+                                if not is_buffered_edit:
+                                    if search_str and (tc_idx, norm_fp) != focused_edit_file:
+                                        focused_edit_file = (tc_idx, norm_fp)
+                                        live_streaming_file = (tc_idx, norm_fp)
+                                        self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                        self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
+                                        self.live_edit_started_signal.emit(norm_fp, search_str)
 
-                                if search_str and replace_str is not None:
-                                    total_r = replace_str.count("\n") + (1 if replace_str else 0)
-                                    prev_r = displayed_lines_per_file.get(stream_key_edit, 0)
-                                    if len(arg_chunk) < 350 and total_r >= prev_r and (now - last_live_emit_time >= 0.045):
+                                    if search_str and replace_str is not None and total_r >= prev_r and (now - last_live_emit_time >= 0.045):
                                         last_live_emit_time = now
                                         displayed_lines_per_file[stream_key_edit] = total_r
+                                        stream_frames_per_file[stream_key_edit] = stream_frames_per_file.get(stream_key_edit, 0) + 1
                                         self.stage_updated.emit(
                                             step_key, "tool", h_title,
                                             i18n.t("tool_live_diff").replace("{cur}", str(total_r)).replace("{total}", str(total_r)),
@@ -773,37 +832,45 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                         if t_type == "edit_file":
                             search_str, replace_str = t_data
                             h_title, _ = self._format_action_title("edit_file", {"file_path": norm_fp})
-                            if search_str and focused_edit_file != norm_fp:
-                                focused_edit_file = norm_fp
-                                live_streaming_file = norm_fp
-                                self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
-                                self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
-                                self.live_edit_started_signal.emit(norm_fp, search_str)
+                            edit_key = f"edit_{norm_fp}"
+                            prev_r = displayed_lines_per_file.get(edit_key, 0)
+                            cur_r = len((replace_str or "").splitlines()) if replace_str is not None else 0
+                            if not (prev_r == 0 and cur_r > 5):
+                                if search_str and focused_edit_file != norm_fp:
+                                    focused_edit_file = norm_fp
+                                    live_streaming_file = norm_fp
+                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                    self.status_changed.emit(i18n.t("status_editing_file").replace("{file}", norm_fp))
+                                    self.live_edit_started_signal.emit(norm_fp, search_str)
 
-                            if search_str and now - last_live_emit_time > 0.04:
-                                last_live_emit_time = now
-                                if replace_str is not None:
-                                    displayed_lines_per_file[f"edit_{norm_fp}"] = len(replace_str.splitlines())
-                                self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
+                                if search_str and now - last_live_emit_time > 0.04:
+                                    last_live_emit_time = now
+                                    if replace_str is not None:
+                                        displayed_lines_per_file[edit_key] = cur_r
+                                        stream_frames_per_file[edit_key] = stream_frames_per_file.get(edit_key, 0) + 1
+                                    self.live_edit_stream_signal.emit(norm_fp, search_str, replace_str)
 
                         elif t_type == "create_file":
                             h_title, _ = self._format_action_title("create_file", {"file_path": norm_fp})
-                            if norm_fp != live_streaming_file:
-                                live_streaming_file = norm_fp
-                                self.file_creation_started.emit(norm_fp)
-                                self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
-                                self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
+                            prev_l = displayed_lines_per_file.get(norm_fp, 0)
+                            line_cnt = len((t_data or "").splitlines())
+                            if not (prev_l == 0 and line_cnt > 6):
+                                if norm_fp != live_streaming_file:
+                                    live_streaming_file = norm_fp
+                                    self.file_creation_started.emit(norm_fp)
+                                    self.stage_updated.emit(step_key, "tool", h_title, i18n.t("editor_live_writing"), "running", norm_fp)
+                                    self.status_changed.emit(i18n.t("status_writing_file").replace("{file}", norm_fp))
 
-                            if now - last_live_emit_time > 0.04:
-                                last_live_emit_time = now
-                                line_cnt = len((t_data or "").splitlines())
-                                displayed_lines_per_file[norm_fp] = line_cnt
-                                self.stage_updated.emit(
-                                    step_key, "tool", h_title,
-                                    i18n.t("tool_live_writing").replace("{cur}", str(line_cnt)).replace("{total}", str(line_cnt)),
-                                    "running", norm_fp
-                                )
-                                self.live_code_stream_signal.emit(norm_fp, t_data)
+                                if now - last_live_emit_time > 0.04:
+                                    last_live_emit_time = now
+                                    displayed_lines_per_file[norm_fp] = line_cnt
+                                    stream_frames_per_file[norm_fp] = stream_frames_per_file.get(norm_fp, 0) + 1
+                                    self.stage_updated.emit(
+                                        step_key, "tool", h_title,
+                                        i18n.t("tool_live_writing").replace("{cur}", str(line_cnt)).replace("{total}", str(line_cnt)),
+                                        "running", norm_fp
+                                    )
+                                    self.live_code_stream_signal.emit(norm_fp, t_data)
 
                     clean_chat = HybridCodeParser.strip_tools_and_code_for_chat(accumulated_response)
                     if clean_chat != last_emitted_clean:
@@ -812,6 +879,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
 
                 elif event_type == "error":
                     stop_heartbeat.set()
+                    hb_thread.join(timeout=0.5)
                     if turn_thought_emitted:
                         self.thought_finished.emit()
                     self.stage_updated.emit("stage_error", "error", i18n.t("stage_comm_error"), str(payload), "failed", "")
@@ -820,6 +888,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     return
 
             stop_heartbeat.set()
+            hb_thread.join(timeout=0.5)
 
             if turn_thought_emitted:
                 self.thought_finished.emit()
@@ -843,13 +912,14 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
 
             if not all_turn_tools:
                 suspicious_patterns = [
-                    r'edit_file', r'create_file', r'initialize_project', r'düzenle', r'değiştir', r'güncelley',
+                    r'edit_file', r'create_file', r'initialize_project',
+                    r'düzenleyece', r'değiştirece', r'güncelleyece',
                     r'ekleyece', r'silece', r'yazacağı', r'oluşturaca', r'başlıyorum', r'indiriyor'
                 ]
                 text_lower = accumulated_response.lower()
                 intends_action = any(re.search(pat, text_lower) for pat in suspicious_patterns)
 
-                if intends_action and nudge_attempts < 2:
+                if action_counter == 0 and intends_action and nudge_attempts < 2:
                     nudge_attempts += 1
                     messages.append({"role": "assistant", "content": accumulated_response or "Starting execution."})
                     nudge_prompt = (
@@ -926,20 +996,32 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                 human_title, target_file = self._format_action_title(tool_name, args)
                 norm_target = HybridCodeParser.normalize_path(target_file) if target_file else ""
 
-                step_key = f"action_{current_turn}_{tool_name}_{norm_target}" if norm_target else f"action_{current_turn}_{tool_name}_{ tc_idx if tool_name == 'initialize_project' else action_counter }"
+                step_key = (
+                    f"action_{current_turn}_{tool_name}_{tc_idx}_{norm_target}"
+                    if (used_native_tools and norm_target)
+                    else (
+                        f"action_{current_turn}_{tool_name}_{norm_target}_{action_counter}"
+                        if norm_target
+                        else f"action_{current_turn}_{tool_name}_{tc_idx if tool_name == 'initialize_project' else action_counter}"
+                    )
+                )
                 self.stage_updated.emit(step_key, "tool", human_title, i18n.t("tool_executing"), "running", norm_target)
                 self.status_changed.emit(human_title.replace("`", ""))
 
                 # CANLI KOD YAZMA VE CERRAHİ DIFF ANİMASYONU:
-                # Eğer sunucu (LM Studio) çıktıyı tamponladığı için satırlar henüz editörde canlı akmadıysa,
+                # Eğer sunucu (LM Studio/Ollama) çıktıyı tamponladığı veya JSON anahtarlarını
+                # alfabetik gönderdiği için satırlar henüz kademeli olarak akmadıysa,
                 # dosyayı diske kaydetmeden önce kod penceresinde satır satır canlı olarak yaz!
                 if tool_name == "create_file" and norm_target:
                     code_body = args.get("content") or args.get("code") or ""
                     total_l = len(code_body.splitlines())
-                    already_shown = displayed_lines_per_file.get(f"create_{tc_idx}_{norm_target}", displayed_lines_per_file.get(norm_target, 0))
-                    if already_shown < total_l - 1 and len(code_body) > 15:
+                    c_key = f"create_{tc_idx}_{norm_target}"
+                    already_shown = displayed_lines_per_file.get(c_key, displayed_lines_per_file.get(norm_target, 0))
+                    frames_shown = stream_frames_per_file.get(c_key, stream_frames_per_file.get(norm_target, 0))
+                    if len(code_body) > 15 and (already_shown < total_l - 1 or frames_shown < 2):
+                        start_l = already_shown if frames_shown >= 2 else 0
                         self._paced_stream_create_file(
-                            norm_target, code_body, step_key, human_title, start_from_line=already_shown
+                            norm_target, code_body, step_key, human_title, start_from_line=start_l
                         )
                     else:
                         if already_shown <= 0:
@@ -950,23 +1032,29 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     s_str = args.get("search_string", "")
                     r_str = args.get("replace_string", "")
                     total_r = len((r_str or "").splitlines())
-                    already_shown_r = displayed_lines_per_file.get(f"edit_{tc_idx}_{norm_target}", displayed_lines_per_file.get(f"edit_{norm_target}", 0))
-                    if s_str and already_shown_r < max(1, total_r - 1):
+                    e_key = f"edit_{tc_idx}_{norm_target}"
+                    already_shown_r = displayed_lines_per_file.get(e_key, displayed_lines_per_file.get(f"edit_{norm_target}", 0))
+                    frames_shown_r = stream_frames_per_file.get(e_key, stream_frames_per_file.get(f"edit_{norm_target}", 0))
+                    if s_str and (already_shown_r < max(1, total_r - 1) or frames_shown_r < 2):
+                        start_r = already_shown_r if frames_shown_r >= 2 else 0
                         self._paced_stream_edit_file(
-                            norm_target, s_str, r_str, step_key, human_title, start_from_line=already_shown_r
+                            norm_target, s_str, r_str, step_key, human_title, start_from_line=start_r
                         )
                     else:
                         if already_shown_r <= 0:
                             self.live_edit_started_signal.emit(norm_target, s_str)
                         self.live_edit_stream_signal.emit(norm_target, s_str, r_str)
 
-                if tool_name == "initialize_project" and tc_idx in pre_executed_init_ids:
-                    result = f"✓ Project workspace initialized at '{self.workspace_dir}'."
+                if tool_name == "initialize_project" and tc_idx in pre_executed_init_results:
+                    result = pre_executed_init_results[tc_idx]
                 else:
                     result = self._execute_tool(tool_name, args)
 
                 success = not str(result).startswith("Hata:") and not str(result).startswith("Error:")
-                exact_call_key = (tool_name, json.dumps(args, sort_keys=True, ensure_ascii=False)[:300])
+                args_digest = hashlib.sha256(
+                    json.dumps(args, sort_keys=True, ensure_ascii=False).encode("utf-8", errors="replace")
+                ).hexdigest()
+                exact_call_key = (tool_name, args_digest)
                 if not success:
                     has_error = True
                     failed_call_counts[exact_call_key] = failed_call_counts.get(exact_call_key, 0) + 1
@@ -1052,8 +1140,10 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
         self.agent_finished.emit()
 
     def _execute_tool(self, name, args):
-        if not hasattr(self.registry, name):
-            return f"Error: '{name}' tool not found."
+        if not name or name.startswith("_") or name not in ALLOWED_AGENT_TOOLS or not hasattr(self.registry, name):
+            return f"Error: '{name}' tool is not permitted or not found."
+        if not isinstance(args, dict):
+            return f"Error ({name}): Tool arguments must be a JSON object."
         try:
             method = getattr(self.registry, name)
             return method(**args)

@@ -171,6 +171,49 @@ class PreviewBundler:
         return hints
 
     @staticmethod
+    def _strip_js_comments(text):
+        """String literal'lar içindeki `https://` gibi ifadeleri bozmadan // ve /* */ yorumlarını temizler."""
+        out = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch in ('"', "'", "`"):
+                quote = ch
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c2 = text[i]
+                    out.append(c2)
+                    if c2 == "\\" and i + 1 < n:
+                        i += 1
+                        out.append(text[i])
+                    elif c2 == quote:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if ch == "/" and nxt == "*":
+                i += 2
+                while i < n:
+                    if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                        i += 2
+                        break
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
     def _detect_path_aliases(project_dir):
         """tsconfig.json içindeki path alias'larını (örn. '@/*' -> './src/*' veya './*') okur."""
         aliases = {}
@@ -179,9 +222,8 @@ class PreviewBundler:
             try:
                 txt, is_bin = PreviewBundler._read_source_text(tsconfig_path)
                 if not is_bin and txt:
-                    # JSONC yorumlarını ve trailing comma'ları temizle
-                    clean = re.sub(r'//.*', '', txt)
-                    clean = re.sub(r'/\*.*?\*/', '', clean, flags=re.DOTALL)
+                    # JSONC yorumlarını (string içindeki https:// URL'lerini bozmadan) ve trailing comma'ları temizle
+                    clean = PreviewBundler._strip_js_comments(txt)
                     clean = re.sub(r',\s*([}\]])', r'\1', clean)
                     cfg = json.loads(clean)
                     paths = (cfg.get("compilerOptions") or {}).get("paths") or {}
@@ -293,7 +335,8 @@ class PreviewBundler:
             return "__PHP_MODE__"
 
         if proj_type == "vanilla":
-            index_path = os.path.join(project_dir, "index.html")
+            entry_rel = PreviewBundler.find_vanilla_entry_html(project_dir)
+            index_path = os.path.join(project_dir, entry_rel)
             if os.path.exists(index_path):
                 try:
                     with open(index_path, "r", encoding="utf-8", errors="replace") as f:
@@ -308,7 +351,7 @@ class PreviewBundler:
                         return html_content.replace("</head>", f"{tailwind_tag}{DEEP_TELEMETRY_INJECTOR}</head>")
                     return f"{tailwind_tag}{DEEP_TELEMETRY_INJECTOR}\n{html_content}"
                 except Exception as e:
-                    return f"<h3>index.html okunamadı: {str(e)}</h3>"
+                    return f"<h3>{entry_rel} okunamadı: {str(e)}</h3>"
 
         code_files = []
         json_files = []
@@ -365,9 +408,8 @@ class PreviewBundler:
         ignored_packages = {"vite", "path", "fs", "url"}
         alias_prefixes = tuple(path_aliases.keys())
         for f in code_files:
-            # Yorum satırlarını ve 'import type' bildirimlerini ayıkla
-            code_no_comments = re.sub(r'//.*', '', f["content"])
-            code_no_comments = re.sub(r'/\*.*?\*/', '', code_no_comments, flags=re.DOTALL)
+            # Yorum satırlarını (string içindeki https:// URL'lerini bozmadan) ve 'import type' bildirimlerini ayıkla
+            code_no_comments = PreviewBundler._strip_js_comments(f["content"])
             matches = re.findall(
                 r'(?:^|;|\{|\}|\n)\s*(?:import(?!\s+type\b)|export(?!\s+type\b))\s+(?:(?:[\w*\s{},]+)\s+from\s+)?[\'"]([^\'"]+)[\'"]',
                 code_no_comments,
@@ -383,10 +425,16 @@ class PreviewBundler:
                     continue
 
                 ext_param = "&external=react,react-dom,three" if "three" in imp else "&external=react,react-dom"
-                if imp.startswith("three/"):
+                if imp == "three":
+                    imports_map[imp] = "https://esm.sh/three@0.160.0?bundle"
+                elif imp.startswith("three/"):
                     imports_map[imp] = "https://esm.sh/" + imp.replace("three/", "three@0.160.0/") + "?bundle" + ext_param
+                elif imp == "@react-three/fiber":
+                    imports_map[imp] = "https://esm.sh/@react-three/fiber@8.15.12?bundle" + ext_param
                 elif imp.startswith("@react-three/fiber/"):
                     imports_map[imp] = "https://esm.sh/" + imp.replace("@react-three/fiber/", "@react-three/fiber@8.15.12/") + "?bundle" + ext_param
+                elif imp == "@react-three/drei":
+                    imports_map[imp] = "https://esm.sh/@react-three/drei@9.96.1?bundle" + ext_param
                 elif imp.startswith("@react-three/drei/"):
                     imports_map[imp] = "https://esm.sh/" + imp.replace("@react-three/drei/", "@react-three/drei@9.96.1/") + "?bundle" + ext_param
                 else:
@@ -404,7 +452,13 @@ class PreviewBundler:
         preferred_entry_js = json.dumps(html_hints.get("entry") or "")
         root_id = html_hints.get("root_id") or "root"
         extra_head_links = "\n    ".join(html_hints.get("head_links") or [])
-        import_map_literal = json.dumps({"imports": imports_map}, indent=4)
+        import_map_literal = json.dumps({"imports": imports_map}, indent=4).replace("</", "<\\/")
+
+        # CSS @import kurallarını stil bloğunun en başına taşı ve </style> kapanışını güvenle kaçır
+        safe_css = re.sub(r'</style', '<\\/style', combined_css, flags=re.IGNORECASE)
+        css_imports = re.findall(r'^\s*@import\s+[^;]+;\s*$', safe_css, flags=re.MULTILINE)
+        css_body_only = re.sub(r'^\s*@import\s+[^;]+;\s*$', '', safe_css, flags=re.MULTILINE)
+        hoisted_imports = "\n        ".join(imp.strip() for imp in css_imports)
 
         return f"""<!DOCTYPE html>
 <html lang="tr">
@@ -418,9 +472,10 @@ class PreviewBundler:
     {extra_head_links}
 
     <style type="text/tailwindcss">
+        {hoisted_imports}
         html {{ color-scheme: dark; }}
         body {{ min-height: 100vh; margin: 0; background-color: #0c0c0e; color: #f8fafc; font-family: sans-serif; }}
-        {combined_css}
+        {css_body_only}
     </style>
 
     <script type="importmap">
@@ -457,24 +512,25 @@ class PreviewBundler:
             }};
         }}
 
-        if (window.__externals[path]) return window.__externals[path];
-        if (path === 'react') return window.__externals['react'];
         if (path === 'react-dom/client' || path === 'react-dom') {{
             const dom = window.__externals['react-dom/client'] || window.__externals['react-dom'];
             if (!dom) return {{}};
+            const baseCreateRoot = dom.createRoot || (dom.default && dom.default.createRoot);
             return {{
                 ...dom,
                 default: dom.default || dom,
-                createRoot: function(container, options) {{
-                    const root = (dom.createRoot || (dom.default && dom.default.createRoot))(container, options);
+                createRoot: baseCreateRoot ? function(container, options) {{
+                    const root = baseCreateRoot(container, options);
                     const originalRender = root.render.bind(root);
                     root.render = function(children) {{
                         originalRender(window.__externals['react'].createElement(window.__ErrorBoundary, null, children));
                     }};
                     return root;
-                }}
+                }} : undefined
             }};
         }}
+        if (window.__externals[path]) return window.__externals[path];
+        if (path === 'react') return window.__externals['react'];
 
         if (path === 'lucide-react') {{
             return new Proxy({{}}, {{
@@ -566,8 +622,15 @@ class PreviewBundler:
         Object.keys(window.__externals).forEach(key => {{
             const pkg = window.__externals[key];
             if (pkg && pkg.default && Object.keys(pkg).length === 1) {{
-                window.__externals[key] = pkg.default;
-                window.__externals[key].default = pkg.default;
+                const defVal = pkg.default;
+                if (defVal && (typeof defVal === 'object' || typeof defVal === 'function')) {{
+                    window.__externals[key] = defVal;
+                    try {{
+                        if (Object.isExtensible(defVal) && !('default' in defVal)) {{
+                            defVal.default = defVal;
+                        }}
+                    }} catch (_e) {{}}
+                }}
             }}
         }});
 

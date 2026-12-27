@@ -39,6 +39,7 @@ class InlineAIPromptBar(QFrame):
         self.txt_input.setPlaceholderText(i18n.t("inline_ai_placeholder"))
         self.txt_input.setStyleSheet("background: transparent; border: none; color: #ffffff; font-size: 12px;")
         self.txt_input.returnPressed.connect(self._on_submit)
+        self.txt_input.installEventFilter(self)
         layout.addWidget(self.txt_input, 1)
 
         self.btn_run = QPushButton(f" {i18n.t('inline_ai_apply')}")
@@ -70,6 +71,20 @@ class InlineAIPromptBar(QFrame):
         self.show()
         self.raise_()
         self.txt_input.setFocus()
+
+    def eventFilter(self, obj, event):
+        from PyQt6.QtCore import QEvent
+        if obj is self.txt_input and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.hide_bar()
+            return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide_bar()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def hide_bar(self):
         self.hide()

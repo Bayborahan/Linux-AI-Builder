@@ -68,7 +68,9 @@ class LiveFloatingThoughtBar(QWidget):
         self.font_size = size
         f = max(9, size - 2)
         self.txt_content.setFont(QFont("DejaVu Sans Mono", f))
-        self.txt_content.setStyleSheet(f"background: transparent; color: #e9d5ff; border: none; font-size: {f}px;")
+        is_light = (settings.get_effective_theme() == "light")
+        txt_c = "#3b0764" if is_light else "#e9d5ff"
+        self.txt_content.setStyleSheet(f"background: transparent; color: {txt_c}; border: none; font-size: {f}px;")
 
     def start_thinking(self):
         self.lbl_head.setText(i18n.t("thought_bar_title"))
@@ -99,6 +101,7 @@ class AgentExecutionTraceCard(QFrame):
         self.start_time = time.time()
         self.final_duration = None
         self.current_overall_status = "running"
+        self.font_size = settings.get("font_size_chat", 13)
         self.steps_map = {}
         self.setObjectName("agentTraceCard")
 
@@ -223,16 +226,20 @@ class AgentExecutionTraceCard(QFrame):
         """)
         self.lbl_title.setStyleSheet(f"color: {title_c}; font-size: 11.5px; font-weight: bold; border:none; background:transparent;")
         self.thought_box.setStyleSheet(f"background: {tb_bg}; border: 1px solid rgba(168, 85, 247, 0.3); border-radius: 6px; padding: 4px;")
-        self.txt_thought.setStyleSheet(f"background: transparent; color: {tb_txt}; border: none; font-size: 10px;")
+        f = max(9, getattr(self, "font_size", 13) - 2)
+        self.txt_thought.setStyleSheet(f"background: transparent; color: {tb_txt}; border: none; font-size: {f}px;")
         for step in self.steps_map.values():
             step["widget"].setStyleSheet(f"QFrame {{ background: {row_bg}; border: 1px solid {row_b}; border-radius: 6px; }}")
             step["title"].setStyleSheet(f"color: {title_c}; font-size: 10.5px; font-weight: 600; border:none; background:transparent; padding-bottom: 1px;")
             step["detail"].setStyleSheet(f"color: {detail_c}; font-size: 9.5px; font-family: monospace; border:none; background:transparent;")
 
     def set_font_size(self, size):
+        self.font_size = size
         f = max(9, size - 2)
         self.txt_thought.setFont(QFont("DejaVu Sans Mono", f))
-        self.txt_thought.setStyleSheet(f"background: transparent; color: #e9d5ff; border: none; font-size: {f}px;")
+        is_light = (settings.get_effective_theme() == "light")
+        tb_txt = "#3b0764" if is_light else "#e9d5ff"
+        self.txt_thought.setStyleSheet(f"background: transparent; color: {tb_txt}; border: none; font-size: {f}px;")
 
     def _toggle_expand(self):
         self.is_expanded = not self.is_expanded
@@ -257,10 +264,16 @@ class AgentExecutionTraceCard(QFrame):
 
     def update_stage(self, step_id, step_type, title, detail, status, target_file=""):
         if step_id not in self.steps_map:
+            is_light = (settings.get_effective_theme() == "light")
+            row_bg = "#f8fafc" if is_light else "rgba(39, 39, 42, 0.45)"
+            row_b = "#e2e8f0" if is_light else "rgba(63, 63, 70, 0.5)"
+            title_c = "#0f172a" if is_light else "#e2e8f0"
+            detail_c = "#475569" if is_light else "#94a3b8"
+
             row = QFrame()
             row.setMinimumWidth(0)
             row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            row.setStyleSheet("QFrame { background: rgba(39, 39, 42, 0.45); border: 1px solid rgba(63, 63, 70, 0.5); border-radius: 6px; }")
+            row.setStyleSheet(f"QFrame {{ background: {row_bg}; border: 1px solid {row_b}; border-radius: 6px; }}")
             r_layout = QHBoxLayout(row)
             r_layout.setContentsMargins(6, 5, 6, 5)
             r_layout.setSpacing(6)
@@ -278,13 +291,13 @@ class AgentExecutionTraceCard(QFrame):
             lbl_step_title.setMinimumWidth(0)
             lbl_step_title.setWordWrap(True)
             lbl_step_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            lbl_step_title.setStyleSheet("color: #e2e8f0; font-size: 10.5px; font-weight: 600; border:none; background:transparent; padding-bottom: 1px;")
+            lbl_step_title.setStyleSheet(f"color: {title_c}; font-size: 10.5px; font-weight: 600; border:none; background:transparent; padding-bottom: 1px;")
 
             lbl_step_detail = QLabel(detail)
             lbl_step_detail.setMinimumWidth(0)
             lbl_step_detail.setWordWrap(True)
             lbl_step_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-            lbl_step_detail.setStyleSheet("color: #94a3b8; font-size: 9.5px; font-family: monospace; border:none; background:transparent;")
+            lbl_step_detail.setStyleSheet(f"color: {detail_c}; font-size: 9.5px; font-family: monospace; border:none; background:transparent;")
 
             info_layout.addWidget(lbl_step_title)
             info_layout.addWidget(lbl_step_detail)
@@ -514,12 +527,21 @@ class ErrorAlertCard(QFrame):
 
         sample = errors_list[:2]
         text_body = "\n".join([f"• {e}" for e in sample])
-        lbl_desc = QLabel(text_body)
-        lbl_desc.setMinimumWidth(0)
-        lbl_desc.setWordWrap(True)
-        lbl_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        lbl_desc.setStyleSheet("color: #fecaca; font-size: 10px; font-family: monospace; border:none; background:transparent;")
-        layout.addWidget(lbl_desc)
+        self.lbl_desc = QLabel(text_body)
+        self.lbl_desc.setMinimumWidth(0)
+        self.lbl_desc.setWordWrap(True)
+        self.lbl_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        layout.addWidget(self.lbl_desc)
+        self.update_ui_theme(settings.get_effective_theme())
+
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        bg = "#fef2f2" if is_light else "rgba(69, 10, 10, 0.45)"
+        title_c = "#b91c1c" if is_light else "#fca5a5"
+        desc_c = "#7f1d1d" if is_light else "#fecaca"
+        self.setStyleSheet(f"QFrame#errorAlertCard {{ background: {bg}; border: 1px solid #dc2626; border-left: 3px solid #ef4444; border-radius: 6px; margin: 0px; }}")
+        self.lbl_title.setStyleSheet(f"color: {title_c}; font-size: 10.5px; font-weight: bold; border:none; background:transparent;")
+        self.lbl_desc.setStyleSheet(f"color: {desc_c}; font-size: 10px; font-family: monospace; border:none; background:transparent;")
 
     def retranslate_ui(self):
         self.lbl_title.setText(i18n.t("chat_error_card_title").replace("{count}", str(len(self.errors))))
@@ -527,7 +549,10 @@ class ErrorAlertCard(QFrame):
 
     def _on_fix_clicked(self):
         err_msg = "\n".join(self.errors[:3])
-        prompt = f"Aşağıdaki önizleme ve teşhis hatalarını çöz:\n```text\n{err_msg}\n```"
+        if i18n.current_lang == "en":
+            prompt = f"Fix the following preview and diagnostic errors:\n```text\n{err_msg}\n```"
+        else:
+            prompt = f"Aşağıdaki önizleme ve teşhis hatalarını çöz:\n```text\n{err_msg}\n```"
         self.fix_all_requested.emit(prompt)
 
 

@@ -1,15 +1,37 @@
 import sys
 import os
+import traceback
 
-os.environ["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
-os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
-os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
-os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+os.environ.setdefault(
+    "QTWEBENGINE_CHROMIUM_FLAGS",
     "--disable-backgrounding-occluded-windows "
     "--enable-zero-copy "
     "--disable-features=CalculateNativeWinOcclusion "
     "--in-process-gpu"
 )
+
+def _install_safe_excepthook():
+    """PyQt6 slot/event içinde yakalanmayan Python hatalarının SIGABRT ile uygulamayı kapatmasını önler."""
+    orig_hook = sys.excepthook
+
+    def _safe_hook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            orig_hook(exc_type, exc_value, exc_tb)
+            return
+        try:
+            sys.stderr.write("[Linux AI Builder] Unhandled exception caught safely:\n")
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=sys.stderr)
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    sys.excepthook = _safe_hook
+
+
+_install_safe_excepthook()
 
 import PyQt6.QtWebEngineWidgets
 from PyQt6.QtCore import Qt, QCoreApplication

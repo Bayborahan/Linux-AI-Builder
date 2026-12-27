@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from core.i18n import i18n
+from core.settings_manager import settings
 from ui.icons import get_svg_icon
 
 class PlanViewWidget(QWidget):
@@ -42,9 +43,9 @@ class PlanViewWidget(QWidget):
 
         layout.addWidget(header)
 
-        prog_box = QFrame()
-        prog_box.setStyleSheet("background: #18181b; border: 1px solid #27272a; border-radius: 8px; padding: 10px;")
-        pb_layout = QVBoxLayout(prog_box)
+        self.prog_box = QFrame()
+        self.prog_box.setStyleSheet("background: #18181b; border: 1px solid #27272a; border-radius: 8px; padding: 10px;")
+        pb_layout = QVBoxLayout(self.prog_box)
         pb_layout.setSpacing(6)
 
         self.lbl_progress_status = QLabel(i18n.t("plan_progress_none"))
@@ -60,7 +61,7 @@ class PlanViewWidget(QWidget):
         """)
         pb_layout.addWidget(self.progress_bar)
 
-        layout.addWidget(prog_box)
+        layout.addWidget(self.prog_box)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -77,13 +78,35 @@ class PlanViewWidget(QWidget):
 
         i18n.language_changed.connect(self.retranslate_ui)
 
+    def update_ui_theme(self, theme_mode):
+        is_light = (theme_mode == "light")
+        accent = "#0284c7" if is_light else "#38bdf8"
+        card_bg = "#ffffff" if is_light else "#18181b"
+        scroll_bg = "#f8fafc" if is_light else "#0c0c0e"
+        bdr = "#cbd5e1" if is_light else "#27272a"
+        btn_bg = "#e2e8f0" if is_light else "#27272a"
+        btn_fg = "#0f172a" if is_light else "#eeeeee"
+        muted = "#475569" if is_light else "#a1a1aa"
+        self.title_lbl.setStyleSheet(f"color: {accent}; font-size: 13px; font-weight: bold;")
+        self.btn_refresh.setIcon(get_svg_icon("refresh", color=btn_fg, size=12))
+        self.btn_refresh.setStyleSheet(f"background: {btn_bg}; color: {btn_fg}; border: 1px solid {bdr}; border-radius: 4px; padding: 3px 8px; font-size: 11px;")
+        self.prog_box.setStyleSheet(f"background: {card_bg}; border: 1px solid {bdr}; border-radius: 8px; padding: 10px;")
+        self.lbl_progress_status.setStyleSheet(f"color: {muted}; font-size: 11px; font-weight: bold;")
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{ background: {'#e2e8f0' if is_light else '#27272a'}; border-radius: 4px; }}
+            QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #10b981); border-radius: 4px; }}
+        """)
+        self.scroll.setStyleSheet(f"QScrollArea {{ border: 1px solid {bdr}; border-radius: 8px; background: {scroll_bg}; }}")
+        self.tasks_container.setStyleSheet(f"background: {scroll_bg};")
+        self.reload_plan()
+
     def retranslate_ui(self):
         self.title_lbl.setText(i18n.t("plan_title"))
         self.btn_refresh.setText(f" {i18n.t('plan_btn_refresh')}")
         self.reload_plan()
 
     def set_project_dir(self, p_dir):
-        self.current_project_dir = p_dir
+        self.current_project_dir = p_dir or ""
         self.reload_plan()
 
     def reload_plan(self):
@@ -92,7 +115,15 @@ class PlanViewWidget(QWidget):
             if item.widget():
                 item.widget().deleteLater()
 
+        is_light = (settings.get_effective_theme() == "light")
+        txt_active = "#0f172a" if is_light else "#f1f5f9"
+        txt_done = "#64748b" if is_light else "#94a3b8"
+        h1_col = "#0284c7" if is_light else "#38bdf8"
+        h3_col = "#2563eb" if is_light else "#93c5fd"
+
         if not self.current_project_dir or not os.path.exists(self.current_project_dir):
+            self.progress_bar.setValue(0)
+            self.lbl_progress_status.setText(i18n.t("plan_progress_none"))
             return
 
         plan_path = os.path.join(self.current_project_dir, "plan.md")
@@ -102,7 +133,7 @@ class PlanViewWidget(QWidget):
             eb_layout.setSpacing(12)
 
             empty_lbl = QLabel(i18n.t("plan_empty_desc"))
-            empty_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.5;")
+            empty_lbl.setStyleSheet(f"color: {txt_done}; font-size: 12px; line-height: 1.5;")
             eb_layout.addWidget(empty_lbl)
 
             btn_make_plan = QPushButton(f" {i18n.t('plan_btn_generate')}")
@@ -127,7 +158,7 @@ class PlanViewWidget(QWidget):
             total_tasks = 0
             completed_tasks = 0
 
-            for line in lines:
+            for line_idx, line in enumerate(lines):
                 line_str = line.strip()
                 if not line_str:
                     continue
@@ -137,7 +168,7 @@ class PlanViewWidget(QWidget):
                     text = line_str.lstrip("#").strip()
                     h_card = QLabel(text)
                     size = 14 if level <= 2 else 12
-                    color = "#38bdf8" if level <= 2 else "#93c5fd"
+                    color = h1_col if level <= 2 else h3_col
                     h_card.setStyleSheet(f"color: {color}; font-size: {size}px; font-weight: bold; margin-top: 8px;")
                     self.tasks_layout.insertWidget(self.tasks_layout.count() - 1, h_card)
 
@@ -148,10 +179,11 @@ class PlanViewWidget(QWidget):
                     if is_done:
                         completed_tasks += 1
 
-                    cb = QCheckBox(task_text)
+                    # '&' karakterinin Qt kısayol (mnemonic) alt çizgisine dönüşmesini önle
+                    cb = QCheckBox(task_text.replace("&", "&&"))
                     cb.setChecked(is_done)
-                    cb.setStyleSheet(f"QCheckBox {{ color: {'#94a3b8' if is_done else '#f1f5f9'}; font-size: 12px; {'text-decoration: line-through;' if is_done else ''} }}")
-                    cb.toggled.connect(lambda checked, t_txt=task_text: self._on_task_toggled(t_txt, checked))
+                    cb.setStyleSheet(f"QCheckBox {{ color: {txt_done if is_done else txt_active}; font-size: 12px; {'text-decoration: line-through;' if is_done else ''} }}")
+                    cb.toggled.connect(lambda checked, idx=line_idx: self._on_task_toggled(idx, checked))
                     self.tasks_layout.insertWidget(self.tasks_layout.count() - 1, cb)
 
             if total_tasks > 0:
@@ -165,15 +197,15 @@ class PlanViewWidget(QWidget):
                 )
                 self.lbl_progress_status.setText(status_text)
             else:
-                self.progress_bar.setValue(100)
-                self.lbl_progress_status.setText(i18n.t("plan_progress_complete"))
+                self.progress_bar.setValue(0)
+                self.lbl_progress_status.setText(i18n.t("plan_progress_none"))
 
         except Exception as e:
-            err_lbl = QLabel(f"Error reading plan: {str(e)}")
+            err_lbl = QLabel(f"⚠️ {str(e)}")
             err_lbl.setStyleSheet("color: #ef4444; font-size: 11px;")
             self.tasks_layout.insertWidget(0, err_lbl)
 
-    def _on_task_toggled(self, task_text, checked):
+    def _on_task_toggled(self, line_idx, checked):
         if not self.current_project_dir:
             return
         plan_path = os.path.join(self.current_project_dir, "plan.md")
@@ -182,15 +214,11 @@ class PlanViewWidget(QWidget):
         try:
             with open(plan_path, "r", encoding="utf-8") as f:
                 lines = f.readlines()
-            new_lines = []
-            for l in lines:
-                if l.strip().startswith("- [") and task_text in l:
-                    prefix = "- [x] " if checked else "- [ ] "
-                    new_lines.append(re.sub(r'^(\s*)- \[[ xX]\]\s*', rf'\1{prefix}', l))
-                else:
-                    new_lines.append(l)
-            with open(plan_path, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
+            if 0 <= line_idx < len(lines) and lines[line_idx].strip().startswith("- ["):
+                prefix = "- [x] " if checked else "- [ ] "
+                lines[line_idx] = re.sub(r'^(\s*)- \[[ xX]\]\s*', rf'\1{prefix}', lines[line_idx])
+                with open(plan_path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
             self.reload_plan()
         except Exception:
             pass

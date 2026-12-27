@@ -35,10 +35,12 @@ class ChatSidebarWidget(QWidget):
         self.setMinimumWidth(180)
 
         self.agent_worker = None
+        self._retired_workers = []
         self.current_trace_card = None
         self.current_assistant_bubble = None
         self.attached_files = []
         self.auto_heal_attempts = 0
+        self._last_handled_error = ""
         self.chat_items = []
         self.user_scrolled_up = False
         self._programmatic_scroll = False
@@ -113,6 +115,7 @@ class ChatSidebarWidget(QWidget):
         self.btn_clear_chat = QPushButton()
         self.btn_clear_chat.setFixedSize(20, 20)
         self.btn_clear_chat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_chat.setToolTip(i18n.t("chat_clear_title"))
         self.btn_clear_chat.setIcon(get_svg_icon("trash", color="#a1a1aa", size=12))
         self.btn_clear_chat.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 3px; } QPushButton:hover { background: rgba(125,125,125,0.25); }")
         self.btn_clear_chat.clicked.connect(self.clear_all_chat)
@@ -297,6 +300,8 @@ class ChatSidebarWidget(QWidget):
         self.chat_items.clear()
         self.current_trace_card = None
         self.current_assistant_bubble = None
+        self.auto_heal_attempts = 0
+        self._last_handled_error = ""
         self.attached_files = []
         self._refresh_attachments_ui()
         self._update_context_hud(0, 0)
@@ -379,7 +384,43 @@ class ChatSidebarWidget(QWidget):
         self.chat_items.clear()
         self.current_trace_card = None
         self.current_assistant_bubble = None
+        self.auto_heal_attempts = 0
+        self._last_handled_error = ""
         self._load_chat_history()
+
+    def cleanup_workers(self):
+        if hasattr(self, "_health_timer") and self._health_timer:
+            self._health_timer.stop()
+        if self._quick_scanner and self._quick_scanner.isRunning():
+            self._quick_scanner.wait(800)
+        if self.agent_worker and self.agent_worker.isRunning():
+            self.agent_worker.abort()
+            self.agent_worker.wait(1500)
+        for w in list(self._retired_workers):
+            if w.isRunning():
+                if hasattr(w, "abort"):
+                    w.abort()
+                w.wait(800)
+        self._retired_workers.clear()
+
+    def _retire_worker(self, w):
+        if w is None:
+            return
+        if w.isRunning():
+            if w not in self._retired_workers:
+                self._retired_workers.append(w)
+            try:
+                w.finished.connect(lambda worker=w: self._on_retired_worker_done(worker))
+            except Exception:
+                pass
+        else:
+            w.deleteLater()
+
+    def _on_retired_worker_done(self, w):
+        if w in self._retired_workers:
+            self._retired_workers.remove(w)
+        if w is not self.agent_worker and w is not self._quick_scanner:
+            w.deleteLater()
 
     def _update_context_hud(self, used_tokens, file_count):
         self._last_used_tokens = used_tokens
@@ -390,12 +431,16 @@ class ChatSidebarWidget(QWidget):
 
     def _update_live_status_text(self, status_text):
         self.lbl_live_activity.setText(status_text)
+        is_light = (settings.get_effective_theme() == "light")
         if "⏳" in status_text:
-            self.lbl_live_activity.setStyleSheet("color: #facc15; font-size: 9.5px; font-weight: bold; font-family: monospace; border: none; background: transparent;")
+            col = "#b45309" if is_light else "#facc15"
+            self.lbl_live_activity.setStyleSheet(f"color: {col}; font-size: 9.5px; font-weight: bold; font-family: monospace; border: none; background: transparent;")
         elif "✍️" in status_text or "⚡" in status_text:
-            self.lbl_live_activity.setStyleSheet("color: #38bdf8; font-size: 9.5px; font-weight: bold; font-family: monospace; border: none; background: transparent;")
+            col = "#0284c7" if is_light else "#38bdf8"
+            self.lbl_live_activity.setStyleSheet(f"color: {col}; font-size: 9.5px; font-weight: bold; font-family: monospace; border: none; background: transparent;")
         else:
-            self.lbl_live_activity.setStyleSheet("color: #94a3b8; font-size: 9.5px; font-family: monospace; border: none; background: transparent;")
+            col = "#475569" if is_light else "#94a3b8"
+            self.lbl_live_activity.setStyleSheet(f"color: {col}; font-size: 9.5px; font-family: monospace; border: none; background: transparent;")
 
     def eventFilter(self, obj, event):
         if obj == self.scroll.viewport():
@@ -448,6 +493,10 @@ class ChatSidebarWidget(QWidget):
             QPushButton:hover {{ background: rgba(56, 189, 248, 0.14); }}
         """)
         self.txt_input.setStyleSheet(f"background: transparent; border: none; color: {txt_col}; font-size: {self.txt_input.font_size}px; padding: 4px;")
+        if hasattr(self.txt_input, "update_ui_theme"):
+            self.txt_input.update_ui_theme(theme_mode)
+        self._update_live_status_text(self.lbl_live_activity.text())
+        self._refresh_attachments_ui()
         if hasattr(self, "live_thought_dock"):
             self.live_thought_dock.update_ui_theme(theme_mode)
         for item in self.chat_items:
@@ -464,6 +513,7 @@ class ChatSidebarWidget(QWidget):
         self.btn_model_switcher.setToolTip(i18n.t("flyout_active_model"))
         self.btn_jump_bottom.setText(i18n.t("chat_jump_bottom"))
         self.txt_input.setPlaceholderText(i18n.t("chat_placeholder"))
+        self.sync_server_status(self.cached_models, self.is_model_server_online)
         if self.agent_worker is None or not self.agent_worker.isRunning():
             self.lbl_live_activity.setText(i18n.t("chat_process_ready"))
         self._update_context_hud(self._last_used_tokens, self._last_file_count)
@@ -523,12 +573,17 @@ class ChatSidebarWidget(QWidget):
         if settings.get("agent_auto_healing", True) and (self.agent_worker is None or not self.agent_worker.isRunning()):
             if self.auto_heal_attempts < 2:
                 self.auto_heal_attempts += 1
-                prompt = f"Otomatik Teşhis Sonucu: Aşağıdaki hatalar oluştu, projeyi düzelt:\n```text\n{error_list[0]}\n```"
-                QTimer.singleShot(800, lambda: self.start_healing(prompt))
+                if i18n.current_lang == "en":
+                    prompt = f"Automated Diagnostics Result: The following error occurred, please fix the project:\n```text\n{error_list[0]}\n```"
+                else:
+                    prompt = f"Otomatik Teşhis Sonucu: Aşağıdaki hatalar oluştu, projeyi düzelt:\n```text\n{error_list[0]}\n```"
+                QTimer.singleShot(800, lambda p=prompt: self.start_healing(p, is_auto_heal=True))
 
-    def start_healing(self, prompt_text):
+    def start_healing(self, prompt_text, is_auto_heal=False):
+        if self.agent_worker is not None and self.agent_worker.isRunning():
+            return
         self.txt_input.setText(prompt_text)
-        self.send_message()
+        self.send_message(is_auto_heal=is_auto_heal)
 
     def _save_chat_history(self):
         items_data = []
@@ -573,6 +628,10 @@ class ChatSidebarWidget(QWidget):
             print("Sohbet geçmişi yüklenemedi:", e)
 
     def _delete_chat_widget(self, widget):
+        if widget is self.current_trace_card:
+            self.current_trace_card = None
+        if widget is self.current_assistant_bubble:
+            self.current_assistant_bubble = None
         if widget in self.chat_items:
             self.chat_items.remove(widget)
         self.messages_layout.removeWidget(widget)
@@ -587,6 +646,8 @@ class ChatSidebarWidget(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
+            if self.agent_worker is not None and self.agent_worker.isRunning():
+                self.abort_generation()
             for w in list(self.chat_items):
                 self.messages_layout.removeWidget(w)
                 w.deleteLater()
@@ -604,7 +665,9 @@ class ChatSidebarWidget(QWidget):
         return f"workspace-pending-{int(time.time()) % 10000}"
 
     def _on_attach_clicked(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Files", "", "All Files (*)")
+        title = "Select Files" if i18n.current_lang == "en" else "Dosya Seç"
+        flt = "All Files (*)" if i18n.current_lang == "en" else "Tüm Dosyalar (*)"
+        files, _ = QFileDialog.getOpenFileNames(self, title, "", flt)
         if files:
             self._on_files_dropped(files)
 
@@ -630,16 +693,19 @@ class ChatSidebarWidget(QWidget):
             return
 
         self.attachments_bar.show()
+        is_light = (settings.get_effective_theme() == "light")
+        chip_bg = "#e0f2fe" if is_light else "#18181b"
+        chip_fg = "#0369a1" if is_light else "#38bdf8"
         for f in self.attached_files:
             fname = os.path.basename(f)
             chip = QFrame()
-            chip.setStyleSheet("background: #18181b; border: 1px solid #38bdf8; border-radius: 6px; padding: 2px 6px;")
+            chip.setStyleSheet(f"background: {chip_bg}; border: 1px solid {chip_fg}; border-radius: 6px; padding: 2px 6px;")
             c_layout = QHBoxLayout(chip)
             c_layout.setContentsMargins(4, 2, 4, 2)
             c_layout.setSpacing(4)
 
             lbl = QLabel(f"📎 {fname}")
-            lbl.setStyleSheet("color: #38bdf8; font-size: 10px; border: none; background: transparent;")
+            lbl.setStyleSheet(f"color: {chip_fg}; font-size: 10px; border: none; background: transparent;")
             c_layout.addWidget(lbl)
 
             btn_del = QPushButton()
@@ -779,10 +845,17 @@ class ChatSidebarWidget(QWidget):
                 return
             workspace.editor_tabs.on_live_edit_stream(full_path, search_str, partial_replace)
 
-    def send_message(self):
+    def send_message(self, is_auto_heal=False):
+        if self.agent_worker is not None and self.agent_worker.isRunning():
+            return
+
         text = self.txt_input.toPlainText().strip()
         if not text and not self.attached_files:
             return
+
+        if not is_auto_heal:
+            self.auto_heal_attempts = 0
+            self._last_handled_error = ""
 
         self.txt_input.clear()
         self.txt_input.setFixedHeight(38)
@@ -803,7 +876,7 @@ class ChatSidebarWidget(QWidget):
         display_text = text
         if self.attached_files:
             names = [os.path.basename(f) for f in self.attached_files]
-            display_text += f"\n\n📎 <i>{i18n.t('chat_attachments_label')}: {', '.join(names)}</i>"
+            display_text += f"\n\n📎 {i18n.t('chat_attachments_label')}: {', '.join(names)}"
 
         chat_font = settings.get("font_size_chat", 13)
         self._add_message("user", display_text, font_size=chat_font)
@@ -833,37 +906,41 @@ class ChatSidebarWidget(QWidget):
             self.live_thought_dock.finish_thinking()
         self._scroll_to_bottom(force=True)
 
-        terminal_cb = workspace.terminal_dock.send_command if workspace else None
         conv_history = self._build_conversation_history()
         active_editor_path = workspace.editor_tabs.current_active_path if workspace else ""
 
-        self.agent_worker = AutonomousAgentWorker(
+        self._retire_worker(self.agent_worker)
+        worker = AutonomousAgentWorker(
             prompt=text,
             workspace_dir=active_project,
-            terminal_callback=terminal_cb,
+            terminal_callback=None,
             attachments=list(self.attached_files),
             history_messages=conv_history,
             active_editor_file=active_editor_path
         )
-        self.agent_worker.stage_updated.connect(self._on_stage_updated)
-        self.agent_worker.status_changed.connect(self._update_live_status_text)
-        self.agent_worker.context_usage_updated.connect(self._update_context_hud)
-        self.agent_worker.thought_received.connect(self._on_thought)
-        self.agent_worker.thought_finished.connect(self._on_thought_finished)
-        self.agent_worker.chunk_received.connect(self._on_chunk)
-        self.agent_worker.turn_text_updated.connect(self._on_turn_text_updated)
-        self.agent_worker.stats_updated.connect(lambda t, tps: self.lbl_token_hud.setText(f"~{t}t | ⚡{tps}t/s"))
-        self.agent_worker.project_dir_changed_signal.connect(self._on_project_dir_changed)
-        self.agent_worker.file_creation_started.connect(self._on_file_creation_started)
-        self.agent_worker.live_code_stream_signal.connect(self._on_live_code_stream)
-        self.agent_worker.live_edit_started_signal.connect(self._on_live_edit_started)
-        self.agent_worker.live_edit_stream_signal.connect(self._on_live_edit_stream)
-        self.agent_worker.file_modified_signal.connect(self._on_file_modified)
-        self.agent_worker.command_confirm_requested.connect(self._on_command_confirm_requested)
-        self.agent_worker.preview_js_requested.connect(self._on_preview_js_requested)
-        self.agent_worker.error_occurred.connect(self._on_error)
-        self.agent_worker.agent_finished.connect(self._on_agent_finished)
-        self.agent_worker.start()
+        self.agent_worker = worker
+        worker.stage_updated.connect(self._on_stage_updated)
+        worker.status_changed.connect(self._update_live_status_text)
+        worker.context_usage_updated.connect(self._update_context_hud)
+        worker.thought_received.connect(self._on_thought)
+        worker.thought_finished.connect(self._on_thought_finished)
+        worker.chunk_received.connect(self._on_chunk)
+        worker.turn_text_updated.connect(self._on_turn_text_updated)
+        worker.stats_updated.connect(lambda t, tps: self.lbl_token_hud.setText(f"~{t}t | ⚡{tps}t/s"))
+        worker.project_dir_changed_signal.connect(self._on_project_dir_changed)
+        worker.file_creation_started.connect(self._on_file_creation_started)
+        worker.live_code_stream_signal.connect(self._on_live_code_stream)
+        worker.live_edit_started_signal.connect(self._on_live_edit_started)
+        worker.live_edit_stream_signal.connect(self._on_live_edit_stream)
+        worker.file_modified_signal.connect(self._on_file_modified)
+        worker.command_confirm_requested.connect(self._on_command_confirm_requested)
+        worker.preview_js_requested.connect(self._on_preview_js_requested)
+        if workspace and hasattr(workspace, "terminal_dock"):
+            worker.terminal_command_requested.connect(workspace.terminal_dock.send_command)
+        worker.error_occurred.connect(self._on_error)
+        worker.agent_finished.connect(self._on_agent_finished)
+        worker.finished.connect(lambda w=worker: self._on_retired_worker_done(w))
+        worker.start()
 
         self.attached_files = []
         self._refresh_attachments_ui()
@@ -937,7 +1014,7 @@ class ChatSidebarWidget(QWidget):
         if not self.current_assistant_bubble:
             chat_font = settings.get("font_size_chat", 13)
             self.current_assistant_bubble = self._add_message("assistant", "", font_size=chat_font)
-        self.current_assistant_bubble.append_text(f"\n\n<span style='color:#ef4444;'>{err_msg}</span>")
+        self.current_assistant_bubble.append_text(f"\n\n⚠️ {err_msg}")
         self._scroll_to_bottom()
         self._save_chat_history()
 
@@ -961,9 +1038,14 @@ class ChatSidebarWidget(QWidget):
                     pass
 
                 issues = ProjectDiagnosticsEngine.audit_entire_project(p_dir)
+                added_cnt = 0
                 for iss in issues:
-                    workspace.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"])
-                    workspace.current_preview_errors.append(f"{iss['file']} (Satır {iss['line']}): {iss['message']}")
+                    if workspace.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+                        added_cnt += 1
+                    workspace.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
+                if added_cnt:
+                    workspace.total_errors += added_cnt
+                    workspace.error_count_changed.emit(workspace.total_errors)
 
                 if workspace.current_preview_errors and settings.get("agent_auto_healing", True):
                     QTimer.singleShot(700, lambda: self.handle_preview_errors(workspace.current_preview_errors))
@@ -974,7 +1056,10 @@ class ChatSidebarWidget(QWidget):
 
     def abort_generation(self):
         if self.agent_worker:
-            self.agent_worker.abort()
+            worker = self.agent_worker
+            worker.abort()
+            self._retire_worker(worker)
+            self.agent_worker = None
             self.live_thought_dock.finish_thinking()
             self.btn_model_switcher.setText(f"{i18n.t('agent_status_stopped')} ▾")
             self._update_live_status_text(f"⏹ {i18n.t('agent_status_stopped')}")

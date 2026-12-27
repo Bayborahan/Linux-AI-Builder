@@ -425,7 +425,7 @@ class QScintillaEditor(QsciScintilla):
         if len(text) > 120000:
             return
 
-        for m in re.finditer(rf'\b{re.escape(word)}\b', text):
+        for m in re.finditer(rf'(?<![a-zA-Z0-9_$]){re.escape(word)}(?![a-zA-Z0-9_$])', text):
             start_byte = len(text[:m.start()].encode("utf-8"))
             len_byte = len(word.encode("utf-8"))
             self.SendScintilla(QsciScintilla.SCI_INDICATORFILLRANGE, start_byte, len_byte)
@@ -491,11 +491,21 @@ class QScintillaEditor(QsciScintilla):
         if not self._color_popup.geometry().adjusted(-6, -6, 6, 14).contains(gpos):
             self._color_popup.hide()
 
+    def _line_col_from_point(self, pos):
+        """QPoint koordinatını Scintilla (line, col) çiftine güvenle dönüştürür."""
+        try:
+            byte_pos = self.SendScintilla(QsciScintilla.SCI_POSITIONFROMPOINTCLOSE, int(pos.x()), int(pos.y()))
+            if byte_pos is None or byte_pos < 0:
+                return -1, -1
+            return self.lineIndexFromPosition(byte_pos)
+        except Exception:
+            return -1, -1
+
     def _on_hover_timeout(self):
         if self.is_streaming_mode or not self._hover_mouse_pos:
             return
         pos = self._hover_mouse_pos
-        line, col = self.lineIndexFromPoint(pos)
+        line, col = self._line_col_from_point(pos)
         if line < 0:
             self._color_popup.hide()
             return
@@ -520,7 +530,7 @@ class QScintillaEditor(QsciScintilla):
             self._hover_mouse_pos = event.pos()
             self._hover_timer.start()
             if self._color_popup.isVisible():
-                line, col = self.lineIndexFromPoint(event.pos())
+                line, col = self._line_col_from_point(event.pos())
                 if line < 0 or not find_color_literal_at_col(self.text(line), col):
                     self._popup_hide_timer.start()
         super().mouseMoveEvent(event)
@@ -538,7 +548,7 @@ class QScintillaEditor(QsciScintilla):
         self._color_popup.hide()
         # Ctrl + Tık ile HEX / RGB / RGBA / HSL renk kodlarını canlı seçiciyle değiştir
         if event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-            line, col = self.lineIndexFromPoint(event.pos())
+            line, col = self._line_col_from_point(event.pos())
             if line >= 0 and not self.isReadOnly():
                 hit = find_color_literal_at_col(self.text(line), col)
                 if hit:
@@ -555,7 +565,7 @@ class QScintillaEditor(QsciScintilla):
             if not word:
                 return
             line_text = self.text(line)
-            for m in re.finditer(rf'\b{re.escape(word)}\b', line_text):
+            for m in re.finditer(rf'(?<![a-zA-Z0-9_$]){re.escape(word)}(?![a-zA-Z0-9_$])', line_text):
                 if m.start() <= col <= m.end():
                     self.setSelection(line, m.start(), line, m.end())
                     return
@@ -570,19 +580,33 @@ class QScintillaEditor(QsciScintilla):
         sel_bytes = sel_text.encode("utf-8")
         n_sels = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONS)
         existing = set()
-        last_end = 0
+        main_sel = self.SendScintilla(QsciScintilla.SCI_GETMAINSELECTION)
+        anchor_end = 0
         for s_idx in range(n_sels):
             a = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONNSTART, s_idx)
             b = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONNEND, s_idx)
             existing.add((a, b))
-            if b > last_end:
-                last_end = b
+            if s_idx == main_sel:
+                anchor_end = b
 
-        next_pos = full_bytes.find(sel_bytes, last_end)
-        if next_pos == -1:
-            next_pos = full_bytes.find(sel_bytes, 0)
-        if next_pos != -1 and (next_pos, next_pos + len(sel_bytes)) not in existing:
-            self.SendScintilla(QsciScintilla.SCI_ADDSELECTION, next_pos + len(sel_bytes), next_pos)
+        # Ana seçimden ileriye doğru, gerekirse başa sararak henüz seçilmemiş ilk eşleşmeyi bul
+        search_pos = anchor_end
+        wrapped = False
+        while True:
+            next_pos = full_bytes.find(sel_bytes, search_pos)
+            if next_pos == -1:
+                if wrapped:
+                    break
+                wrapped = True
+                search_pos = 0
+                continue
+            cand = (next_pos, next_pos + len(sel_bytes))
+            if cand not in existing:
+                self.SendScintilla(QsciScintilla.SCI_ADDSELECTION, cand[1], cand[0])
+                break
+            search_pos = cand[1]
+            if wrapped and search_pos >= anchor_end:
+                break
 
     def _move_selected_lines(self, direction):
         """Alt+Yukarı / Alt+Aşağı: Aktif satırı veya seçili bloğu bir satır yukarı/aşağı taşır."""
@@ -604,23 +628,29 @@ class QScintillaEditor(QsciScintilla):
         if direction > 0 and l_to >= total - 1:
             return
 
-        lines_list = self.text().replace("\r\n", "\n").split("\n")
-        if direction < 0:
-            swap_line = lines_list[l_from - 1]
-            block = lines_list[l_from:l_to + 1]
-            lines_list[l_from - 1:l_to + 1] = block + [swap_line]
-            new_from, new_to = l_from - 1, l_to - 1
-        else:
-            swap_line = lines_list[l_to + 1]
-            block = lines_list[l_from:l_to + 1]
-            lines_list[l_from:l_to + 2] = [swap_line] + block
-            new_from, new_to = l_from + 1, l_to + 1
+        eol = "\r\n" if "\r\n" in self.text(l_from) else "\n"
+        first_vis = self.firstVisibleLine()
+        block_lines = [self.text(i).rstrip("\r\n") for i in range(l_from, l_to + 1)]
 
         self.beginUndoAction()
-        self.selectAll()
-        self.replaceSelectedText("\n".join(lines_list))
-        self.setSelection(new_from, 0, new_to, len(lines_list[new_to]))
+        if direction < 0:
+            swap_line = self.text(l_from - 1).rstrip("\r\n")
+            replacement = eol.join(block_lines + [swap_line])
+            last_len = len(self.text(l_to).rstrip("\r\n"))
+            self.setSelection(l_from - 1, 0, l_to, last_len)
+            self.replaceSelectedText(replacement)
+            new_from, new_to = l_from - 1, l_to - 1
+        else:
+            swap_line = self.text(l_to + 1).rstrip("\r\n")
+            replacement = eol.join([swap_line] + block_lines)
+            last_len = len(self.text(l_to + 1).rstrip("\r\n"))
+            self.setSelection(l_from, 0, l_to + 1, last_len)
+            self.replaceSelectedText(replacement)
+            new_from, new_to = l_from + 1, l_to + 1
+
+        self.setSelection(new_from, 0, new_to, len(block_lines[-1]))
         self.endUndoAction()
+        self.SendScintilla(QsciScintilla.SCI_SETFIRSTVISIBLELINE, first_vis)
 
     def _duplicate_selected_lines(self):
         """Ctrl+Shift+D: Aktif satırı veya seçili bloğu hemen altına çoğaltır."""
@@ -634,19 +664,21 @@ class QScintillaEditor(QsciScintilla):
             l_from, _ = self.getCursorPosition()
             l_to = l_from
 
-        lines_list = self.text().replace("\r\n", "\n").split("\n")
-        block = lines_list[l_from:l_to + 1]
-        lines_list[l_to + 1:l_to + 1] = block
-        new_from = l_to + 1
-        new_to = new_from + len(block) - 1
+        eol = "\r\n" if "\r\n" in self.text(l_from) else "\n"
+        block_lines = [self.text(i).rstrip("\r\n") for i in range(l_from, l_to + 1)]
+        end_col = len(block_lines[-1])
 
         self.beginUndoAction()
-        self.selectAll()
-        self.replaceSelectedText("\n".join(lines_list))
-        self.setSelection(new_from, 0, new_to, len(lines_list[new_to]))
+        self.insertAt(eol + eol.join(block_lines), l_to, end_col)
+        new_from = l_to + 1
+        new_to = new_from + len(block_lines) - 1
+        self.setSelection(new_from, 0, new_to, len(block_lines[-1]))
         self.endUndoAction()
 
     def keyPressEvent(self, event):
+        if self._color_popup.isVisible():
+            self._color_popup.hide()
+            self._hovered_color_ctx = None
         mods = event.modifiers()
         key = event.key()
 
@@ -695,13 +727,16 @@ class QScintillaEditor(QsciScintilla):
             event.accept()
             return
 
-        # Otomatik Parantez ve Tırnak Kapatma
+        # Otomatik Parantez ve Tırnak Kapatma (yalnızca tek imleçte, tek geri-alma adımıyla)
         ch = event.text()
         pairs = {'(': ')', '{': '}', '[': ']', '"': '"', "'": "'", '`': '`'}
-        if ch in pairs and not self.isReadOnly():
+        n_sels = self.SendScintilla(QsciScintilla.SCI_GETSELECTIONS)
+        if ch in pairs and not self.isReadOnly() and n_sels <= 1:
             if self.hasSelectedText():
                 sel = self.selectedText()
+                self.beginUndoAction()
                 self.replaceSelectedText(f"{ch}{sel}{pairs[ch]}")
+                self.endUndoAction()
                 return
             line, col = self.getCursorPosition()
             line_txt = self.text(line)
@@ -710,10 +745,12 @@ class QScintillaEditor(QsciScintilla):
                 self.setCursorPosition(line, col + 1)
                 return
             if not next_ch or next_ch in " \t\r\n)]};,>":
+                self.beginUndoAction()
                 super().keyPressEvent(event)
                 line_now, col_now = self.getCursorPosition()
                 self.insertAt(pairs[ch], line_now, col_now)
                 self.setCursorPosition(line_now, col_now)
+                self.endUndoAction()
                 return
 
         super().keyPressEvent(event)
@@ -789,6 +826,7 @@ class QScintillaEditor(QsciScintilla):
         elif ext in ("md", "markdown"): lexer = QsciLexerMarkdown(self)
         elif ext == "sql": lexer = QsciLexerSQL(self)
 
+        old_lexer = self.lexer()
         if lexer:
             apis = QsciAPIs(lexer)
             for kw in KEYWORDS_SET:
@@ -798,6 +836,8 @@ class QScintillaEditor(QsciScintilla):
             self.setLexer(lexer)
         else:
             self.setLexer(None)
+        if old_lexer is not None and old_lexer is not lexer:
+            old_lexer.deleteLater()
 
         self._enforce_margin_colors(palette)
 
@@ -880,3 +920,17 @@ class QScintillaEditor(QsciScintilla):
             set_s(3, palette["number"]); set_s(4, palette["preprocessor"])
             set_s(5, palette["string"]); set_s(7, palette["keyword"], True)
             set_s(8, palette["operator"])
+
+        elif isinstance(lexer, QsciLexerSQL):
+            for i in (1, 2, 3, 15): set_s(i, palette["comment"])
+            set_s(4, palette["number"]); set_s(5, palette["keyword"], True)
+            for i in (6, 7): set_s(i, palette["string"])
+            set_s(10, palette["operator"]); set_s(11, palette["identifier"])
+            set_s(16, palette["function"], True); set_s(19, palette["class"], True)
+
+        elif isinstance(lexer, QsciLexerMarkdown):
+            for i in (2, 3, 4, 5): set_s(i, palette["keyword"], True)
+            for i in (6, 7, 8, 9, 10, 11, 12, 13): set_s(i, palette["tag"], True)
+            set_s(14, palette["operator"]); set_s(15, palette["comment"])
+            for i in (16, 17, 18): set_s(i, palette["string"])
+            for i in (19, 20, 21, 22): set_s(i, palette["function"])

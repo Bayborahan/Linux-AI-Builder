@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from core.env_utils import clean_subprocess_env
 
 IGNORED_DIRS = {
     "venv", ".venv", "env", ".git", "node_modules", "__pycache__",
@@ -15,8 +16,9 @@ IGNORED_DIRS = {
 }
 
 PYTHON_GUI_RE = re.compile(
-    r'\b(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet)\b'
-    r'|from\s+gi\.repository\s+import\s+[^\n]*\bGtk\b',
+    r'(?:^|\n)\s*(?:import\s+[^\n#]*\b(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet)\b'
+    r'|from\s+(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet)(?:\.[A-Za-z0-9_]+)?\s+import\b'
+    r'|from\s+gi\.repository\s+import\s+[^\n#]*\bGtk\b)',
 )
 
 RUST_GUI_CRATES = (
@@ -192,13 +194,26 @@ def detect_native_gui_project(project_dir):
     if not project_dir or not os.path.isdir(project_dir):
         return None
 
-    # 1. Rust GUI projesi (Cargo.toml)
+    # 1. Rust GUI projesi (Cargo.toml — yalnızca bağımlılık bölümlerini tara)
     cargo_toml = os.path.join(project_dir, "Cargo.toml")
     if os.path.isfile(cargo_toml):
         try:
             with open(cargo_toml, "r", encoding="utf-8", errors="replace") as cf:
                 cargo_txt = cf.read()
-            if any(re.search(rf'\b{re.escape(c)}\b', cargo_txt) for c in RUST_GUI_CRATES):
+            dep_lines = []
+            in_deps = False
+            for raw_l in cargo_txt.splitlines():
+                s_l = raw_l.split("#", 1)[0].strip()
+                if not s_l:
+                    continue
+                if s_l.startswith("[") and s_l.endswith("]"):
+                    sec = s_l[1:-1].strip().lower()
+                    in_deps = ("dependencies" in sec)
+                    continue
+                if in_deps:
+                    dep_lines.append(s_l)
+            deps_blob = "\n".join(dep_lines)
+            if any(re.search(rf'^\s*{re.escape(c)}\s*=', deps_blob, re.MULTILINE) for c in RUST_GUI_CRATES):
                 m_name = re.search(r'^\s*name\s*=\s*"([^"]+)"', cargo_txt, re.MULTILINE)
                 bin_name = m_name.group(1) if m_name else os.path.basename(os.path.abspath(project_dir))
                 return {
@@ -250,9 +265,10 @@ def detect_native_gui_project(project_dir):
             "needs_build": False,
         }
 
-    # 3. C / C++ GUI projesi
+    # 3. C / C++ GUI projesi (başlık dosyaları da dahil)
     c_files = []
     cpp_files = []
+    header_files = []
     for root, dirs, files in os.walk(project_dir):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for f in sorted(files):
@@ -262,10 +278,12 @@ def detect_native_gui_project(project_dir):
                 c_files.append(fp)
             elif fl.endswith((".cpp", ".cc", ".cxx")):
                 cpp_files.append(fp)
+            elif fl.endswith((".h", ".hpp", ".hh", ".hxx")):
+                header_files.append(fp)
 
     all_native_srcs = cpp_files + c_files
     combined_head = ""
-    for src in all_native_srcs[:25]:
+    for src in (all_native_srcs[:25] + header_files[:25]):
         try:
             with open(src, "r", encoding="utf-8", errors="replace") as sf:
                 combined_head += sf.read(12000) + "\n"
@@ -288,10 +306,11 @@ def detect_native_gui_project(project_dir):
 
 def build_native_project(project_dir, spec):
     """
-    C/C++ veya Rust GUI projesini proje klasörünü kirletmeden /tmp önbelleğinde (veya Cargo target'ında) derler.
+    C/C++ veya Rust GUI projesini proje klasörünü kirletmeden kullanıcıya özel önbellekte derler.
     Döndürür: (ok, run_argv, build_output)
     """
     kind = spec.get("kind")
+    build_env = clean_subprocess_env(strip_ide_venv=True, project_dir=project_dir)
 
     if kind == "python_gui":
         py_bin = spec.get("python_bin") or _pick_python_executable(project_dir)
@@ -305,6 +324,7 @@ def build_native_project(project_dir, spec):
         res = subprocess.run(
             [cargo, "build", "--color=never"],
             cwd=project_dir,
+            env=build_env,
             capture_output=True,
             text=True,
             timeout=300,
@@ -315,7 +335,6 @@ def build_native_project(project_dir, spec):
         bin_name = spec.get("bin_name", "")
         bin_path = os.path.join(project_dir, "target", "debug", bin_name)
         if not os.path.isfile(bin_path):
-            # Alternatif olarak target/debug içindeki ilk çalıştırılabilir dosyayı bul
             dbg_dir = os.path.join(project_dir, "target", "debug")
             if os.path.isdir(dbg_dir):
                 for item in os.listdir(dbg_dir):
@@ -333,8 +352,14 @@ def build_native_project(project_dir, spec):
             return False, [], f"Hata: '{'g++' if kind == 'cpp_gui' else 'gcc'}' derleyicisi bulunamadı."
 
         proj_hash = hashlib.sha1(os.path.abspath(project_dir).encode("utf-8")).hexdigest()[:12]
-        out_dir = os.path.join(tempfile.gettempdir(), "linux-ai-builder-preview", proj_hash)
-        os.makedirs(out_dir, exist_ok=True)
+        cache_root = os.path.expanduser("~/.cache/linux-ai-builder/native-preview")
+        os.makedirs(cache_root, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(cache_root, 0o700)
+        except OSError:
+            pass
+        out_dir = os.path.join(cache_root, proj_hash)
+        os.makedirs(out_dir, mode=0o700, exist_ok=True)
         out_bin = os.path.join(out_dir, "app_preview")
 
         cflags, libs = _detect_pkg_config_flags(spec.get("combined_head", ""))
@@ -346,7 +371,7 @@ def build_native_project(project_dir, spec):
         cmd.extend(["-o", out_bin])
         cmd.extend(libs)
 
-        res = subprocess.run(cmd, cwd=project_dir, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(cmd, cwd=project_dir, env=build_env, capture_output=True, text=True, timeout=120)
         out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         if res.returncode != 0:
             return False, [], out[-3000:]
@@ -357,24 +382,8 @@ def build_native_project(project_dir, spec):
 
 def build_gui_launch_env(display_str=None, project_dir=None):
     """Hedef masaüstü uygulamasının sanal X11 ekranına temizce bağlanması için ortam değişkenlerini hazırlar."""
-    env = os.environ.copy()
+    env = clean_subprocess_env(strip_ide_venv=True, project_dir=project_dir)
     env["PYTHONUNBUFFERED"] = "1"
-
-    # IDE'nin kendi venv ortamının hedef projenin sistem paketlerini (numpy vb.) gizlemesini önle
-    ide_venv = _get_ide_venv_root()
-    if ide_venv:
-        proj_real = os.path.realpath(project_dir) if project_dir else ""
-        # Hedef proje kendi başına IDE'nin kendisi değilse IDE venv değişkenlerini temizle
-        if not proj_real or not ide_venv.startswith(proj_real + os.sep):
-            if os.path.realpath(env.get("VIRTUAL_ENV", "")) == ide_venv:
-                env.pop("VIRTUAL_ENV", None)
-            env.pop("PYTHONHOME", None)
-            if "PATH" in env:
-                filtered = [
-                    p for p in env["PATH"].split(os.pathsep)
-                    if p and not os.path.realpath(p).startswith(ide_venv)
-                ]
-                env["PATH"] = os.pathsep.join(filtered)
 
     if display_str:
         env["DISPLAY"] = display_str
@@ -393,15 +402,24 @@ def terminate_process_group(proc, timeout=1.2):
         return
     try:
         if proc.poll() is None:
+            own_pgid = os.getpgrp()
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                pgid = os.getpgid(proc.pid)
+                if pgid != own_pgid:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
             except Exception:
                 proc.terminate()
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != own_pgid:
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        proc.kill()
                 except Exception:
                     proc.kill()
                 try:

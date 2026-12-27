@@ -5,11 +5,12 @@ import threading
 import time
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QStackedWidget, QPlainTextEdit
+    QStackedWidget, QPlainTextEdit, QSizePolicy
 )
 from PyQt6.QtGui import QGuiApplication, QPixmap
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 
+from core.env_utils import clean_subprocess_env
 from core.i18n import i18n
 from core.native_preview import (
     build_gui_launch_env,
@@ -25,8 +26,8 @@ from ui.icons import get_svg_icon
 class _NativeBuildWorker(QThread):
     build_finished = pyqtSignal(int, bool, list, str)
 
-    def __init__(self, run_id, project_dir, spec):
-        super().__init__()
+    def __init__(self, run_id, project_dir, spec, parent=None):
+        super().__init__(parent)
         self.run_id = run_id
         self.project_dir = project_dir
         self.spec = spec
@@ -42,22 +43,24 @@ class _NativeBuildWorker(QThread):
 class _XvfbMjpegWorker(QThread):
     frame_ready = pyqtSignal(bytes)
 
-    def __init__(self, display_str, width, height):
-        super().__init__()
+    def __init__(self, display_str, width, height, parent=None):
+        super().__init__(parent)
         self.display_str = display_str
         self.width = max(320, int(width))
         self.height = max(240, int(height))
         self._stop = threading.Event()
+        self._proc_lock = threading.Lock()
         self._proc = None
 
     def stop(self):
         self._stop.set()
-        terminate_process_group(self._proc)
-        self._proc = None
+        with self._proc_lock:
+            proc = self._proc
+        terminate_process_group(proc)
 
     def run(self):
         ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
+        if not ffmpeg or self._stop.is_set():
             return
         cmd = [
             ffmpeg,
@@ -71,16 +74,25 @@ class _XvfbMjpegWorker(QThread):
             "-q:v", "6",
             "-",
         ]
+        proc = None
         try:
-            self._proc = subprocess.Popen(
+            if self._stop.is_set():
+                return
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=clean_subprocess_env(),
                 start_new_session=True,
             )
+            with self._proc_lock:
+                self._proc = proc
+            if self._stop.is_set():
+                terminate_process_group(proc)
+                return
             buf = bytearray()
-            while not self._stop.is_set() and self._proc and self._proc.poll() is None:
-                chunk = self._proc.stdout.read(16384)
+            while not self._stop.is_set() and proc.poll() is None:
+                chunk = proc.stdout.read(16384)
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -101,15 +113,23 @@ class _XvfbMjpegWorker(QThread):
         except Exception:
             pass
         finally:
-            terminate_process_group(self._proc)
-            self._proc = None
+            if proc and proc.stdout:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            terminate_process_group(proc)
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._proc = None
 
 
 class NativePreviewWidget(QWidget):
     runtime_log_signal = pyqtSignal(str, str, int)  # level, message, line
     app_crashed_signal = pyqtSignal(str)
-    _append_log_signal = pyqtSignal(str)
+    _append_log_signal = pyqtSignal(int, str)
     _show_crash_signal = pyqtSignal(int, str)
+    _app_exited_signal = pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -117,6 +137,7 @@ class NativePreviewWidget(QWidget):
         self.current_project_dir = ""
         self.current_spec = None
         self.active_display = ""
+        self._active_display_size = (800, 600)
         self.active_backend = ""
         self._run_counter = 0
 
@@ -124,12 +145,14 @@ class NativePreviewWidget(QWidget):
         self._app_proc = None
         self._build_worker = None
         self._stream_worker = None
+        self._retired_workers = []
         self._log_thread = None
         self._stop_log_ev = threading.Event()
         self._last_frame_pixmap = None
 
         self._append_log_signal.connect(self._on_append_runtime_log)
         self._show_crash_signal.connect(self._on_show_crash_panel)
+        self._app_exited_signal.connect(self._on_app_exited)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -182,6 +205,8 @@ class NativePreviewWidget(QWidget):
 
         self.stream_label = QLabel()
         self.stream_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stream_label.setMinimumSize(1, 1)
+        self.stream_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.stream_label.setStyleSheet("background-color: #09090b; color: #94a3b8; font-size: 12px;")
         self.surface_stack.addWidget(self.stream_label)
 
@@ -212,6 +237,8 @@ class NativePreviewWidget(QWidget):
     def retranslate_ui(self):
         self.btn_restart.setText(f" {i18n.t('native_preview_restart')}")
         self.btn_stop.setText(f" {i18n.t('btn_stop')}")
+        if not self.active_display and self._app_proc is None:
+            self.lbl_status.setText(i18n.t("native_preview_idle"))
 
     def update_ui_theme(self, theme_mode):
         is_light = (theme_mode == "light")
@@ -245,9 +272,31 @@ class NativePreviewWidget(QWidget):
             self.lbl_status.setText(f"⏳ {label} ({entry})...")
             self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
 
-        self._build_worker = _NativeBuildWorker(run_id, self.current_project_dir, self.current_spec)
-        self._build_worker.build_finished.connect(self._on_build_finished)
-        self._build_worker.start()
+        self._retire_worker(self._build_worker)
+        worker = _NativeBuildWorker(run_id, self.current_project_dir, self.current_spec, parent=self)
+        worker.build_finished.connect(self._on_build_finished)
+        worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
+        self._build_worker = worker
+        worker.start()
+
+    def _retire_worker(self, worker):
+        if worker is None:
+            return
+        if worker.isRunning():
+            if worker not in self._retired_workers:
+                self._retired_workers.append(worker)
+            try:
+                worker.finished.connect(lambda w=worker: self._cleanup_retired_worker(w))
+            except Exception:
+                pass
+        else:
+            worker.deleteLater()
+
+    def _cleanup_retired_worker(self, worker):
+        if worker in self._retired_workers:
+            self._retired_workers.remove(worker)
+        if worker is not self._build_worker and worker is not self._stream_worker:
+            worker.deleteLater()
 
     def restart_preview(self):
         if self.current_project_dir and self.current_spec:
@@ -282,14 +331,14 @@ class NativePreviewWidget(QWidget):
 
         w = max(520, self.surface_stack.width() or 800)
         h = max(380, self.surface_stack.height() or 600)
+        self._active_display_size = (w, h)
         label = (self.current_spec or {}).get("label", "Native GUI")
+        host_env = clean_subprocess_env()
 
         display_str = None
         if backend == "embedded_xephyr":
             display_str = find_free_x_display()
             self.surface_stack.setCurrentWidget(self.canvas_host)
-            # Yalnızca Xephyr gerçekten başlatılırken geçici native gömme yüzeyi oluştur
-            # (WebEngine ile aynı QStackedWidget içinde duran sabit WA_NativeWindow X11'de boş ekrana yol açabilir)
             self._destroy_embed_surface()
             embed_w = QWidget(self.canvas_host)
             embed_w.setStyleSheet("background-color: #09090b;")
@@ -313,10 +362,10 @@ class NativePreviewWidget(QWidget):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=host_env,
                 start_new_session=True,
             )
             if not wait_for_x_display(display_str, timeout=3.5):
-                # Gömme başarısız olursa güvenli olarak doğrudan başlatma yedeğine düş
                 terminate_process_group(self._display_proc)
                 self._display_proc = None
                 display_str = None
@@ -334,6 +383,7 @@ class NativePreviewWidget(QWidget):
                 [xvfb_bin, display_str, "-screen", "0", f"{w}x{h}x24", "-ac", "-nolisten", "tcp"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=host_env,
                 start_new_session=True,
             )
             if wait_for_x_display(display_str, timeout=3.5):
@@ -341,7 +391,7 @@ class NativePreviewWidget(QWidget):
                 self.surface_stack.setCurrentWidget(self.stream_label)
                 self.lbl_status.setText(f"● {label} · Xvfb Stream ({display_str})")
                 self.lbl_status.setStyleSheet("color: #4ade80; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
-                self._stream_worker = _XvfbMjpegWorker(display_str, w, h)
+                self._stream_worker = _XvfbMjpegWorker(display_str, w, h, parent=self)
                 self._stream_worker.frame_ready.connect(self._on_stream_frame)
                 self._stream_worker.start()
             else:
@@ -354,11 +404,13 @@ class NativePreviewWidget(QWidget):
         elif backend == "standalone_xephyr":
             display_str = find_free_x_display()
             xephyr_bin = shutil.which("Xephyr")
+            sw, sh = min(1100, w), min(760, h)
+            self._active_display_size = (sw, sh)
             self._display_proc = subprocess.Popen(
                 [
                     xephyr_bin,
                     display_str,
-                    "-screen", f"{min(1100, w)}x{min(760, h)}",
+                    "-screen", f"{sw}x{sh}",
                     "-resizeable",
                     "-ac",
                     "-br",
@@ -367,6 +419,7 @@ class NativePreviewWidget(QWidget):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=host_env,
                 start_new_session=True,
             )
             if wait_for_x_display(display_str, timeout=3.5):
@@ -402,11 +455,14 @@ class NativePreviewWidget(QWidget):
                 start_new_session=True,
             )
         except Exception as e:
+            self._cleanup_display_resources()
             self.lbl_status.setText(f"❌ {str(e)}")
             self.runtime_log_signal.emit("error", f"[NATIVE_LAUNCH_ERROR] {str(e)}", 1)
             return
 
-        self._stop_log_ev.clear()
+        # Her çalıştırma için bağımsız durdurma olayı oluştur (eski thread yarış koşulunu önle)
+        run_stop_ev = threading.Event()
+        self._stop_log_ev = run_stop_ev
         proc_ref = self._app_proc
         cur_run_id = run_id
 
@@ -416,13 +472,13 @@ class NativePreviewWidget(QWidget):
             try:
                 if proc_ref.stdout:
                     for raw_line in proc_ref.stdout:
-                        if self._stop_log_ev.is_set():
+                        if run_stop_ev.is_set():
                             break
                         line = raw_line.rstrip("\r\n")
                         if not line:
                             continue
                         all_lines.append(line)
-                        self._append_log_signal.emit(line)
+                        self._append_log_signal.emit(cur_run_id, line)
                         is_err = any(
                             k in line for k in (
                                 "Traceback", "Error:", "Exception:", "Segmentation fault",
@@ -434,26 +490,49 @@ class NativePreviewWidget(QWidget):
                             err_lines.append(line)
                         self.runtime_log_signal.emit(lvl, f"[NATIVE] {line}", 1)
                 rc = proc_ref.wait()
-                if not self._stop_log_ev.is_set() and rc not in (0, -15, -9, 143):
-                    tail = "\n".join(all_lines[-20:]) if all_lines else f"Process exited with code {rc}"
-                    summary = "\n".join(err_lines[-6:]) if err_lines else tail
-                    self._show_crash_signal.emit(cur_run_id, tail)
-                    self.app_crashed_signal.emit(summary)
+                if not run_stop_ev.is_set():
+                    self._app_exited_signal.emit(cur_run_id, rc)
+                    if rc not in (0, -15, -9, 143):
+                        tail = "\n".join(all_lines[-20:]) if all_lines else f"Process exited with code {rc}"
+                        summary = "\n".join(err_lines[-6:]) if err_lines else tail
+                        self._show_crash_signal.emit(cur_run_id, tail)
+                        self.app_crashed_signal.emit(summary)
             except Exception:
                 pass
+            finally:
+                if proc_ref and proc_ref.stdout:
+                    try:
+                        proc_ref.stdout.close()
+                    except Exception:
+                        pass
 
         self._log_thread = threading.Thread(target=_read_logs, daemon=True)
         self._log_thread.start()
 
-    def _on_append_runtime_log(self, line):
+    def _on_append_runtime_log(self, run_id, line):
+        if run_id != self._run_counter:
+            return
         self.txt_build_log.appendPlainText(line)
+
+    def _on_app_exited(self, run_id, rc):
+        if run_id != self._run_counter:
+            return
+        # Uygulama kapandığında sanal ekranı ve ffmpeg akışını arka planda bırakma
+        self._cleanup_display_resources()
+        self._app_proc = None
+        if rc == 0:
+            self.lbl_status.setText(i18n.t("native_preview_idle"))
+            self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
 
     def _on_show_crash_panel(self, run_id, detail_text):
         if run_id != self._run_counter:
             return
-        self.lbl_status.setText("❌ Uygulama hata ile kapandı")
+        is_en = (i18n.current_lang == "en")
+        self.lbl_status.setText("❌ App exited with error" if is_en else "❌ Uygulama hata ile kapandı")
         self.lbl_status.setStyleSheet("color: #ef4444; font-size: 10.5px; font-family: monospace; font-weight: bold; border: none; background: transparent;")
-        self.lbl_info_headline.setText("❌ Native Uygulama Başlatılamadı / Hata ile Kapandı:")
+        self.lbl_info_headline.setText(
+            "❌ Native Application Failed / Crashed:" if is_en else "❌ Native Uygulama Başlatılamadı / Hata ile Kapandı:"
+        )
         if detail_text and not self.txt_build_log.toPlainText().strip():
             self.txt_build_log.setPlainText(detail_text)
         self.surface_stack.setCurrentWidget(self.info_panel)
@@ -476,13 +555,16 @@ class NativePreviewWidget(QWidget):
 
         if self.active_display and shutil.which("ffmpeg"):
             try:
+                dw, dh = self._active_display_size
                 res = subprocess.run(
                     [
                         "ffmpeg", "-y", "-loglevel", "error",
-                        "-f", "x11grab", "-i", f"{self.active_display}.0",
+                        "-f", "x11grab", "-video_size", f"{dw}x{dh}",
+                        "-i", f"{self.active_display}.0",
                         "-frames:v", "1", save_path,
                     ],
                     capture_output=True,
+                    env=clean_subprocess_env(),
                     timeout=4,
                 )
                 if res.returncode == 0 and os.path.exists(save_path) and os.path.getsize(save_path) > 0:
@@ -494,6 +576,24 @@ class NativePreviewWidget(QWidget):
         if not pix.isNull():
             return pix.save(save_path, "PNG")
         return False
+
+    def _cleanup_display_resources(self):
+        if self._stream_worker:
+            sw = self._stream_worker
+            self._stream_worker = None
+            try:
+                sw.stop()
+                if not sw.wait(1200):
+                    self._retire_worker(sw)
+                else:
+                    sw.deleteLater()
+            except Exception:
+                pass
+
+        terminate_process_group(self._display_proc)
+        self._display_proc = None
+        self._destroy_embed_surface()
+        self.active_display = ""
 
     def _destroy_embed_surface(self):
         if getattr(self, "_xephyr_embed_widget", None) is not None:
@@ -509,22 +609,19 @@ class NativePreviewWidget(QWidget):
         self._run_counter += 1
         self._stop_log_ev.set()
 
-        if self._stream_worker:
+        if self._build_worker:
+            bw = self._build_worker
+            self._build_worker = None
             try:
-                self._stream_worker.stop()
-                self._stream_worker.wait(800)
+                bw.build_finished.disconnect(self._on_build_finished)
             except Exception:
                 pass
-            self._stream_worker = None
+            self._retire_worker(bw)
 
         terminate_process_group(self._app_proc)
         self._app_proc = None
 
-        terminate_process_group(self._display_proc)
-        self._display_proc = None
-
-        self._destroy_embed_surface()
-        self.active_display = ""
+        self._cleanup_display_resources()
         self._last_frame_pixmap = None
         self.lbl_status.setText(i18n.t("native_preview_idle"))
         self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-family: monospace; border: none; background: transparent;")
