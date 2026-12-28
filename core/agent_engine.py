@@ -67,7 +67,7 @@ class AutonomousAgentWorker(QThread):
     error_occurred = pyqtSignal(str)
     agent_finished = pyqtSignal()
 
-    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None, active_editor_file="", enable_ui_bridges=True):
+    def __init__(self, prompt, workspace_dir=".", terminal_callback=None, attachments=None, history_messages=None, active_editor_file="", enable_ui_bridges=True, preview_errors=None):
         super().__init__()
         self.prompt = prompt
         self.workspace_dir = os.path.abspath(workspace_dir)
@@ -75,6 +75,7 @@ class AutonomousAgentWorker(QThread):
         self.attachments = attachments or []
         self.history_messages = history_messages or []
         self.active_editor_file = os.path.abspath(active_editor_file) if active_editor_file else ""
+        self.preview_errors = [str(e).strip() for e in (preview_errors or []) if str(e).strip()]
         self._pending_lock = threading.Lock()
         self._confirm_events = {}
         self._confirm_results = {}
@@ -89,6 +90,7 @@ class AutonomousAgentWorker(QThread):
             workspace_changed_callback=self._on_workspace_dir_changed,
             command_confirm_callback=self._request_command_confirmation if enable_ui_bridges else None,
             preview_js_callback=self._request_preview_js if enable_ui_bridges else None,
+            runtime_errors=self.preview_errors,
         )
         self.is_aborted = False
 
@@ -286,6 +288,15 @@ class AutonomousAgentWorker(QThread):
             "`plan.md` exists in the workspace. Adhere to its architecture and update `- [ ]` tasks to `- [x]` via `edit_file` as you complete them."
         )
 
+        preview_err_note = ""
+        if self.preview_errors:
+            unique_errs = list(dict.fromkeys(self.preview_errors))[:12]
+            preview_err_note = (
+                "\n[LIVE PREVIEW CONSOLE / RUNTIME ERRORS CURRENTLY ACTIVE]:\n"
+                + "\n".join(f"- {err}" for err in unique_errs)
+                + "\n"
+            )
+
         context_text = f"""
 ### ACTIVE PROJECT FULL CODEBASE & FILES ###
 - Project Name: {proj_name}
@@ -298,13 +309,15 @@ class AutonomousAgentWorker(QThread):
 
 [COMPLETE SOURCE CODE CONTENTS (WITH LINE NUMBERS)]:
 {all_snippets}
-{omitted_note}{init_folder_directive}
+{omitted_note}{preview_err_note}{init_folder_directive}
 {plan_directive}
 
 [ARCHITECTURAL EXECUTION DIRECTIVE]:
 All loaded project files are already shown above. Do NOT waste turns re-reading files already displayed above.
 - Call `create_file` to create new files. Always output `"file_path"` FIRST, then `"content"`.
 - Call `edit_file` to surgically update existing files. Always output `"file_path"` FIRST, then `"search_string"`, then `"replace_string"`.
+- NEVER claim a bug is fixed or files were modified unless you actually invoked `edit_file`/`create_file` and received a `✓` confirmation in this run.
+- When the user reports a runtime, logic, physics, rendering, or UI bug, do NOT dismiss it just because `check_errors` reports 0 syntax errors — inspect the relevant source code above and fix the root cause with `edit_file`.
 - Proactively call `download_google_font`, `search_and_download_image`, `search_and_download_sound`, and `add_cdn_library` whenever external fonts, images, sounds, or libraries are needed!
 """
         return context_text, loaded_names, total_chars
@@ -477,6 +490,50 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
             self.live_edit_stream_signal.emit(norm_fp, search_str, partial_rep)
             time.sleep(sleep_sec)
 
+    @staticmethod
+    def _detect_unexecuted_claim(response_text, action_counter, file_write_count):
+        """Araç çağırmadan aksiyon niyeti, sahte 'düzelttim' iddiası veya sohbete kod dökümünü yakalar.
+
+        Dönüş: '' (sorun yok), 'intent', 'false_fix', veya 'code_dump'.
+        """
+        text = str(response_text or "")
+        text_lower = text.lower()
+        if not text_lower.strip():
+            return ""
+
+        if file_write_count == 0:
+            # Sohbete doğrudan kod bloğu yazıp dosya aracını çağırmadıysa yakala
+            if "```" in text and re.search(r'```[a-zA-Z0-9_+-]*\n[\s\S]{40,}```', text):
+                return "code_dump"
+
+            # Dosya yazmadan geçmiş zamanlı 'düzelttim / güncellendi / fixed' iddiası
+            false_fix_patterns = [
+                r'\bdüzeltti[mnk]?\b', r'\bdüzeltildi\b', r'\bdüzeltilmiştir\b',
+                r'\bgüncelledi[mnk]?\b', r'\bgüncellendi\b', r'\bgüncellenmiştir\b',
+                r'\bdeğiştirdi[mnk]?\b', r'\bdeğiştirildi\b',
+                r'\bekledi[mnk]?\b', r'\beklendi\b',
+                r'\buyguladı[mnk]?\b', r'\buygulandı\b',
+                r'\bçözdü[mnk]?\b', r'\bçözüldü\b', r'\bonarıldı\b', r'\byeniden yazıldı\b',
+                r'\b(?:i(?:\'ve| have)?\s+)?(?:fixed|resolved|updated|modified|patched|applied the fix|made the changes?)\b',
+                r'\b(?:has|have)\s+been\s+(?:fixed|resolved|updated|modified|applied)\b',
+            ]
+            # "düzeltilmedi / değiştirilmedi / not fixed" gibi olumsuz cümleleri hariç tut
+            negated = re.search(r'(?:düzeltilmedi|güncellenmedi|değiştirilmedi|uygulanmadı|not\s+fixed|haven\'t\s+modified|did\s+not\s+modify)', text_lower)
+            if not negated and any(re.search(pat, text_lower) for pat in false_fix_patterns):
+                return "false_fix"
+
+        if action_counter == 0:
+            intent_patterns = [
+                r'edit_file', r'create_file', r'initialize_project',
+                r'düzenleyece', r'değiştirece', r'güncelleyece',
+                r'ekleyece', r'silece', r'yazacağı', r'oluşturaca', r'başlıyorum', r'indiriyor',
+                r'\bi(?:\'ll| will)\s+(?:edit|update|fix|create|modify)\b',
+            ]
+            if any(re.search(pat, text_lower) for pat in intent_patterns):
+                return "intent"
+
+        return ""
+
     def run(self):
         start_wall_time = time.time()
         show_telemetry = settings.get("show_prompt_telemetry", True)
@@ -544,6 +601,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
         current_turn = 0
         nudge_attempts = 0
         action_counter = 0
+        file_write_count = 0
         last_modified_files = []
 
         while current_turn < max_turns and not self.is_aborted:
@@ -911,21 +969,32 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     all_turn_tools.append((tc_id, t_name, json.dumps(p_args, ensure_ascii=False), p_args, idx_t))
 
             if not all_turn_tools:
-                suspicious_patterns = [
-                    r'edit_file', r'create_file', r'initialize_project',
-                    r'düzenleyece', r'değiştirece', r'güncelleyece',
-                    r'ekleyece', r'silece', r'yazacağı', r'oluşturaca', r'başlıyorum', r'indiriyor'
-                ]
-                text_lower = accumulated_response.lower()
-                intends_action = any(re.search(pat, text_lower) for pat in suspicious_patterns)
-
-                if action_counter == 0 and intends_action and nudge_attempts < 2:
+                claim_kind = self._detect_unexecuted_claim(accumulated_response, action_counter, file_write_count)
+                if claim_kind and nudge_attempts < 2:
                     nudge_attempts += 1
+                    # Sahte 'düzelttim' veya yarım kalmış niyet metnini sohbet baloncuğundan temizle
+                    if last_emitted_clean:
+                        self.turn_text_updated.emit(current_turn, "")
                     messages.append({"role": "assistant", "content": accumulated_response or "Starting execution."})
-                    nudge_prompt = (
-                        "[SYSTEM REMINDER]: You stated an intention to perform an action but finished your turn without calling any tool! "
-                        "Please invoke `initialize_project`, `create_file`, `edit_file`, or the appropriate tool IMMEDIATELY!"
-                    )
+                    if claim_kind == "false_fix":
+                        nudge_prompt = (
+                            "[SYSTEM VERIFICATION FAILURE — NO FILES WERE MODIFIED]: "
+                            "You claimed the bug was fixed or files were updated, but ZERO write tools (`edit_file` / `create_file`) "
+                            "were actually executed in this run! Reading or running `check_errors` does NOT modify files. "
+                            "You MUST invoke `edit_file(file_path=..., search_string=..., replace_string=...)` or `create_file(...)` "
+                            "RIGHT NOW to apply the real fix on disk."
+                        )
+                    elif claim_kind == "code_dump":
+                        nudge_prompt = (
+                            "[SYSTEM VERIFICATION FAILURE — CODE WRITTEN IN CHAT INSTEAD OF TOOL]: "
+                            "You pasted a code block into chat without calling `edit_file` or `create_file`, so ZERO files were updated on disk! "
+                            "Apply those exact changes right now using `edit_file` or `create_file`."
+                        )
+                    else:
+                        nudge_prompt = (
+                            "[SYSTEM REMINDER]: You stated an intention to perform an action but finished your turn without calling any tool! "
+                            "Please invoke `initialize_project`, `create_file`, `edit_file`, or the appropriate tool IMMEDIATELY!"
+                        )
                     messages.append({"role": "user", "content": nudge_prompt})
                     self.status_changed.emit(i18n.t("status_nudging"))
                     continue
@@ -1093,8 +1162,9 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     "initialize_project", "create_file", "edit_file", "delete_file", "rename_file", "copy_file",
                     "download_google_font", "search_and_download_image", "search_and_download_sound",
                     "download_file_from_url", "add_cdn_library", "resolve_missing_assets_and_icons",
-                    "audit_workspace_files", "execute_command"
+                    "audit_workspace_files", "execute_command", "install_package"
                 ):
+                    file_write_count += 1
                     if norm_target:
                         last_modified_files.append(os.path.basename(norm_target))
                     self.file_modified_signal.emit(norm_target)

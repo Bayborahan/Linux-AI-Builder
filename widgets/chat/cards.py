@@ -331,10 +331,15 @@ class AgentExecutionTraceCard(QFrame):
                 "title": lbl_step_title,
                 "detail": lbl_step_detail,
                 "status_icon": lbl_status_icon,
-                "btn_action": btn_action
+                "btn_action": btn_action,
+                "status": status,
+                "target_file": target_file or "",
             }
 
         step = self.steps_map[step_id]
+        step["status"] = status
+        if target_file:
+            step["target_file"] = target_file
         step["title"].setText(title)
         step["detail"].setText(detail)
         step["detail"].setVisible(bool(detail))
@@ -372,6 +377,16 @@ class AgentExecutionTraceCard(QFrame):
         step["widget"].updateGeometry()
         self.steps_container.updateGeometry()
         self.updateGeometry()
+
+    def get_completed_tool_summary(self):
+        """Bu turda başarıyla tamamlanan araç adımlarının kısa özetini döner."""
+        items = []
+        for step in self.steps_map.values():
+            if step.get("step_type") == "tool" and step.get("status") == "completed":
+                t = step["title"].text().strip()
+                if t and t not in items:
+                    items.append(t)
+        return items[:8]
 
 
 class MessageBubble(QWidget):

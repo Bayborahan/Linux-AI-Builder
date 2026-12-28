@@ -280,7 +280,7 @@ AGENT_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "check_errors",
-            "description": "Checks all syntax, runtime, and broken link errors across the project.",
+            "description": "Checks static syntax, broken local links, and any captured live preview console errors. NOTE: Static syntax checks do NOT detect logic, physics, rendering, or UI behavior bugs — when the user reports a bug, inspect the relevant source code directly and fix it with `edit_file`.",
             "parameters": {"type": "object", "properties": {}}
         }
     },

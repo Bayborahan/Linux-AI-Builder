@@ -643,6 +643,56 @@ class TestRegressionsV105(unittest.TestCase):
         for w in (tabs, chat, console, plan, timeline, explorer, quick_open, proj_search, flyout):
             w.deleteLater()
 
+    def test_false_fix_claim_nudge_and_runtime_error_visibility(self):
+        # Model read files (action_counter=2) but modified 0 files and claimed fixed -> MUST catch!
+        self.assertEqual(
+            AutonomousAgentWorker._detect_unexecuted_claim("Dosyaları inceledim, hata bulundu ve düzeltildi.", 2, 0),
+            "false_fix",
+        )
+        self.assertEqual(
+            AutonomousAgentWorker._detect_unexecuted_claim("I have fixed the physics collision bug.", 1, 0),
+            "false_fix",
+        )
+        # Raw markdown code dump in chat without any write tool -> MUST catch!
+        self.assertEqual(
+            AutonomousAgentWorker._detect_unexecuted_claim("İşte çözüm:\n```js\nfunction fixCollision(a, b) {\n  return a.x === b.x && a.y === b.y;\n}\n```", 1, 0),
+            "code_dump",
+        )
+        # Once a write tool actually succeeded (file_write_count >= 1), claiming fixed is valid
+        self.assertEqual(
+            AutonomousAgentWorker._detect_unexecuted_claim("Hata bulundu ve düzeltildi.", 2, 1),
+            "",
+        )
+        # Negated phrasing should not false-trigger
+        self.assertEqual(
+            AutonomousAgentWorker._detect_unexecuted_claim("Henüz düzeltilmedi, önce bilgi gerekiyor.", 0, 0),
+            "",
+        )
+
+        with tempfile.TemporaryDirectory() as ws:
+            with open(os.path.join(ws, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<!doctype html><html><body><canvas id='c'></canvas></body></html>")
+
+            # Live preview console errors must appear in both check_errors() and workspace context
+            rt_err = "TypeError: Cannot read properties of undefined (reading 'position')"
+            reg = ToolRegistry(workspace_dir=ws, runtime_errors=[rt_err])
+            err_report = reg.check_errors()
+            self.assertIn("TypeError", err_report)
+
+            reg_clean = ToolRegistry(workspace_dir=ws, runtime_errors=[])
+            clean_report = reg_clean.check_errors()
+            self.assertIn("tespit ETMEZ", clean_report)
+
+            worker = AutonomousAgentWorker(
+                prompt="Fix the crash",
+                workspace_dir=ws,
+                enable_ui_bridges=False,
+                preview_errors=[rt_err],
+            )
+            ctx, _, _ = worker._collect_workspace_context()
+            self.assertIn("LIVE PREVIEW CONSOLE / RUNTIME ERRORS", ctx)
+            self.assertIn(rt_err, ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

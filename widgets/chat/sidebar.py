@@ -725,11 +725,19 @@ class ChatSidebarWidget(QWidget):
 
     def _build_conversation_history(self):
         history = []
+        pending_tools = []
         for w in self.chat_items:
-            if isinstance(w, MessageBubble):
+            if isinstance(w, AgentExecutionTraceCard):
+                if hasattr(w, "get_completed_tool_summary"):
+                    pending_tools = w.get_completed_tool_summary()
+            elif isinstance(w, MessageBubble):
                 txt = w.content_lbl.text().strip()
                 if txt:
+                    if w.role == "assistant" and pending_tools:
+                        summary = ", ".join(pending_tools)
+                        txt = f"[Executed tools in this turn: {summary}]\n{txt}"
                     history.append({"role": w.role, "content": txt})
+                pending_tools = []
         return history
 
     def _on_project_dir_changed(self, old_dir, new_dir):
@@ -908,6 +916,7 @@ class ChatSidebarWidget(QWidget):
 
         conv_history = self._build_conversation_history()
         active_editor_path = workspace.editor_tabs.current_active_path if workspace else ""
+        live_preview_errors = list(getattr(workspace, "current_preview_errors", []) or []) if workspace else []
 
         self._retire_worker(self.agent_worker)
         worker = AutonomousAgentWorker(
@@ -916,7 +925,8 @@ class ChatSidebarWidget(QWidget):
             terminal_callback=None,
             attachments=list(self.attached_files),
             history_messages=conv_history,
-            active_editor_file=active_editor_path
+            active_editor_file=active_editor_path,
+            preview_errors=live_preview_errors,
         )
         self.agent_worker = worker
         worker.stage_updated.connect(self._on_stage_updated)
@@ -964,6 +974,8 @@ class ChatSidebarWidget(QWidget):
     def _on_turn_text_updated(self, turn_idx, clean_text):
         self.live_thought_dock.finish_thinking()
         if not clean_text.strip():
+            if self.current_assistant_bubble:
+                self.current_assistant_bubble.set_turn_text(turn_idx, "")
             return
         if not self.current_assistant_bubble:
             chat_font = settings.get("font_size_chat", 13)

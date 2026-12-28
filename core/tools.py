@@ -77,6 +77,7 @@ class ToolRegistry:
         workspace_changed_callback=None,
         command_confirm_callback=None,
         preview_js_callback=None,
+        runtime_errors=None,
     ):
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.web_engine_view = web_engine_view
@@ -84,6 +85,7 @@ class ToolRegistry:
         self.workspace_changed_callback = workspace_changed_callback
         self.command_confirm_callback = command_confirm_callback
         self.preview_js_callback = preview_js_callback
+        self.runtime_errors = [str(e).strip() for e in (runtime_errors or []) if str(e).strip()]
         self.pending_multimodal_files = []
 
     def set_workspace(self, path):
@@ -938,10 +940,25 @@ class ToolRegistry:
     def check_errors(self):
         issues = ProjectDiagnosticsEngine.audit_entire_project(self.workspace_dir)
         dom_rep = self.inspect_preview_dom()
-        if not issues and "KIRIK YEREL BAĞLANTILAR" not in dom_rep:
-            return f"✓ SIFIR HATA: Tüm dosyalar sentaks ve bağlantı denetiminden başarıyla geçti.\n{dom_rep}"
-        err_lines = [f"- {iss['file']} (Satır {iss['line']}): {iss['message']}" for iss in issues]
-        return f"⚠️ Tespit Edilen Sorunlar ({len(issues)} sentaks):\n" + "\n".join(err_lines) + f"\n\n{dom_rep}"
+        rt_errs = list(dict.fromkeys(self.runtime_errors or []))
+
+        parts = []
+        if issues:
+            err_lines = [f"- {iss['file']} (Satır {iss['line']}): {iss['message']}" for iss in issues]
+            parts.append(f"⚠️ Statik Sentaks Sorunları ({len(issues)} adet):\n" + "\n".join(err_lines))
+        if rt_errs:
+            rt_lines = [f"- {e}" for e in rt_errs[:15]]
+            parts.append(f"🔴 Canlı Önizleme Konsol / Çalışma Zamanı Hataları ({len(rt_errs)} adet):\n" + "\n".join(rt_lines))
+
+        if not parts and "KIRIK YEREL BAĞLANTILAR" not in dom_rep:
+            return (
+                "✓ Statik sentaks ve bağlantı denetiminde hata yok.\n"
+                "ℹ️ Not: Bu araç yalnızca statik sözdizimi ve kırık yerel bağlantıları tarar; "
+                "oyun/uygulama mantığı, fizik, 3D sahne/kamera veya görsel davranış hatalarını tespit ETMEZ. "
+                "Kullanıcı bir hata bildirdiyse ilgili kodu inceleyip doğrudan `edit_file` ile düzelt.\n"
+                f"{dom_rep}"
+            )
+        return "\n\n".join(parts + [dom_rep])
 
     def verify_project_completeness(self):
         score = 100
