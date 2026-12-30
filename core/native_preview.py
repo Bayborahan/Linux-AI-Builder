@@ -16,14 +16,23 @@ IGNORED_DIRS = {
 }
 
 PYTHON_GUI_RE = re.compile(
-    r'(?:^|\n)\s*(?:import\s+[^\n#]*\b(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet)\b'
-    r'|from\s+(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet)(?:\.[A-Za-z0-9_]+)?\s+import\b'
-    r'|from\s+gi\.repository\s+import\s+[^\n#]*\bGtk\b)',
+    r'(?:^|\n)\s*(?:'
+    r'import\s+[^\n#]*\b(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet|panda3d|direct\.showbase|ursina|arcade|pyglet|moderngl|moderngl_window|OpenGL|glfw|sdl2|pyray|raylib|vispy|turtle|webview)\b'
+    r'|from\s+(?:PyQt6|PyQt5|PySide6|PySide2|tkinter|Tkinter|customtkinter|pygame|kivy|wx|dearpygui|flet|panda3d|direct|ursina|arcade|pyglet|moderngl|moderngl_window|OpenGL|glfw|sdl2|pyray|raylib|vispy|turtle|webview)(?:\.[A-Za-z0-9_]+)*\s+import\b'
+    r'|from\s+gi\.repository\s+import\s+[^\n#]*\bGtk\b'
+    r')'
+    r'|\bcv2\.imshow\s*\(',
+)
+
+PYTHON_GUI_REQ_RE = re.compile(
+    r'(?:^|\n)\s*(?:panda3d|ursina|pygame(?:-ce)?|arcade|pyglet|pyqt6|pyqt5|pyside6|pyside2|customtkinter|kivy|wxpython|dearpygui|flet|raylib|moderngl-window|pyopengl|pywebview)\b',
+    re.IGNORECASE,
 )
 
 RUST_GUI_CRATES = (
     "eframe", "egui", "iced", "slint", "gtk4", "gtk", "sdl2",
     "winit", "bevy", "fltk", "druid", "gpui", "macroquad", "relm4",
+    "ggez", "minifb", "pixels", "piston", "tao", "glutin",
 )
 
 CPP_GUI_RE = re.compile(
@@ -33,8 +42,13 @@ CPP_GUI_RE = re.compile(
     r'|SDL2?/SDL\.h'
     r'|raylib\.h'
     r'|GLFW/glfw3\.h'
+    r'|GL/(?:glut|freeglut|glew)\.h'
+    r'|glad/glad\.h'
+    r'|imgui\.h'
     r'|FL/Fl\.H'
+    r'|wx/wx\.h'
     r'|SFML/Graphics\.hpp'
+    r'|allegro5/allegro\.h'
     r'|X11/Xlib\.h'
     r')',
 )
@@ -253,6 +267,17 @@ def detect_native_gui_project(project_dir):
                 break
         except Exception:
             continue
+
+    if not has_py_gui and py_candidates:
+        req_txt = os.path.join(project_dir, "requirements.txt")
+        if os.path.isfile(req_txt):
+            try:
+                with open(req_txt, "r", encoding="utf-8", errors="replace") as rf:
+                    if PYTHON_GUI_REQ_RE.search(rf.read(8000)):
+                        has_py_gui = True
+                        first_gui_py = py_candidates[0]
+            except Exception:
+                pass
 
     if has_py_gui:
         entry_py = py_candidates[0] if os.path.basename(py_candidates[0]) in ("main.py", "app.py", "gui.py", "run.py") else first_gui_py

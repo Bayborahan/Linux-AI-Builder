@@ -497,6 +497,16 @@ class TestNativeGuiPreview(unittest.TestCase):
                 self.assertEqual(picked, "/usr/bin/python3")
 
 
+_TEST_QAPP = None
+
+
+def _ensure_test_qapp():
+    global _TEST_QAPP
+    from PyQt6.QtWidgets import QApplication
+    _TEST_QAPP = QApplication.instance() or QApplication([])
+    return _TEST_QAPP
+
+
 class TestRegressionsV105(unittest.TestCase):
     def test_clean_subprocess_env_restores_pyinstaller_ld_library_path(self):
         import sys
@@ -610,7 +620,6 @@ class TestRegressionsV105(unittest.TestCase):
         self.assertIn("OK 2", hybrid[-1]["content"])
 
     def test_ui_widgets_initialize_cleanly(self):
-        from PyQt6.QtWidgets import QApplication
         from widgets.editor.tab_container import EditorTabContainer
         from widgets.chat.sidebar import ChatSidebarWidget
         from widgets.console_view import ConsoleViewWidget
@@ -621,7 +630,7 @@ class TestRegressionsV105(unittest.TestCase):
         from widgets.project_search_dialog import ProjectSearchDialog
         from widgets.flyout_menu import FlyoutMenu
 
-        app = QApplication.instance() or QApplication([])
+        app = _ensure_test_qapp()
         self.assertIsNotNone(app)
 
         tabs = EditorTabContainer()
@@ -692,6 +701,111 @@ class TestRegressionsV105(unittest.TestCase):
             ctx, _, _ = worker._collect_workspace_context()
             self.assertIn("LIVE PREVIEW CONSOLE / RUNTIME ERRORS", ctx)
             self.assertIn(rt_err, ctx)
+
+    def test_universal_error_parser_all_languages_and_console_dedup(self):
+        from PyQt6.QtWidgets import QApplication
+        from core.error_parser import UniversalErrorParser
+        from widgets.console_view import ConsoleViewWidget
+
+        with tempfile.TemporaryDirectory() as ws:
+            os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+            app_py = os.path.join(ws, "src", "app.py")
+            main_rs = os.path.join(ws, "src", "main.rs")
+            main_cpp = os.path.join(ws, "main.cpp")
+            main_go = os.path.join(ws, "main.go")
+            main_java = os.path.join(ws, "Main.java")
+            index_php = os.path.join(ws, "index.php")
+            bad_sh = os.path.join(ws, "broken.sh")
+            for p in (app_py, main_rs, main_cpp, main_go, main_java, index_php):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("// test\n")
+            with open(bad_sh, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env bash\nif [ 1 -eq 1 ]; then\n  echo hi\n")
+
+            # 1. Python traceback (project frame preferred over /usr/lib frame)
+            py_tb = (
+                "Traceback (most recent call last):\n"
+                f'  File "{app_py}", line 42, in run_game\n'
+                "    data = json.loads(raw)\n"
+                '  File "/usr/lib/python3/json/decoder.py", line 355, in raw_decode\n'
+                "    raise JSONDecodeError(msg, s, idx)\n"
+                "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)\n"
+            )
+            py_errs = UniversalErrorParser.extract_errors_from_output(py_tb, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(py_errs), 1)
+            self.assertEqual(py_errs[0]["file"], "src/app.py")
+            self.assertEqual(py_errs[0]["line"], 42)
+
+            # 2. Rust / Cargo error block
+            rs_out = (
+                "error[E0425]: cannot find value `player_hp` in this scope\n"
+                " --> src/main.rs:19:13\n"
+                "  |\n"
+                "19 |     println!(\"{}\", player_hp);\n"
+                "  |                    ^^^^^^^^^ not found in this scope\n"
+            )
+            rs_errs = UniversalErrorParser.extract_errors_from_output(rs_out, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(rs_errs), 1)
+            self.assertEqual(rs_errs[0]["file"], "src/main.rs")
+            self.assertEqual(rs_errs[0]["line"], 19)
+
+            # 3. C++ GCC compiler error
+            cpp_out = "main.cpp:27:15: error: 'cout' was not declared in this scope\n"
+            cpp_errs = UniversalErrorParser.extract_errors_from_output(cpp_out, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(cpp_errs), 1)
+            self.assertEqual(cpp_errs[0]["file"], "main.cpp")
+            self.assertEqual(cpp_errs[0]["line"], 27)
+
+            # 4. Go compile error
+            go_out = "./main.go:14:9: undefined: fmt.Printl\n"
+            go_errs = UniversalErrorParser.extract_errors_from_output(go_out, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(go_errs), 1)
+            self.assertEqual(go_errs[0]["file"], "main.go")
+            self.assertEqual(go_errs[0]["line"], 14)
+
+            # 5. Java stack trace
+            java_out = (
+                'Exception in thread "main" java.lang.NullPointerException: Cannot invoke "String.length()"\n'
+                "\tat Main.main(Main.java:8)\n"
+            )
+            java_errs = UniversalErrorParser.extract_errors_from_output(java_out, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(java_errs), 1)
+            self.assertEqual(java_errs[0]["file"], "Main.java")
+            self.assertEqual(java_errs[0]["line"], 8)
+
+            # 6. PHP Fatal error
+            php_out = f"PHP Fatal error:  Uncaught Error: Call to undefined function foo() in {index_php} on line 11\n"
+            php_errs = UniversalErrorParser.extract_errors_from_output(php_out, project_dir=ws, source_tag="TERMINAL")
+            self.assertEqual(len(php_errs), 1)
+            self.assertEqual(php_errs[0]["file"], "index.php")
+            self.assertEqual(php_errs[0]["line"], 11)
+
+            # 7. Shell static diagnostics catches unclosed if
+            sh_issues = ProjectDiagnosticsEngine.audit_file(bad_sh)
+            self.assertTrue(any("Shell" in iss["message"] for iss in sh_issues))
+
+            # 8. ConsoleViewWidget must NOT falsely merge two distinct Python tracebacks
+            app = _ensure_test_qapp()
+            self.assertIsNotNone(app)
+            cv = ConsoleViewWidget()
+            ok1 = cv.add_log("error", "[TERMINAL] Traceback (most recent call last):\n  File \"a.py\", line 5\nNameError: x", 5, file_path="a.py")
+            ok2 = cv.add_log("error", "[TERMINAL] Traceback (most recent call last):\n  File \"a.py\", line 12\nZeroDivisionError: div", 12, file_path="a.py")
+            ok3 = cv.add_log("error", "[TERMINAL] Traceback (most recent call last):\n  File \"a.py\", line 12\nZeroDivisionError: div", 12, file_path="a.py")
+            self.assertTrue(ok1)
+            self.assertTrue(ok2)
+            self.assertFalse(ok3)  # exact duplicate increments badge
+            self.assertEqual(len(cv.logs), 2)
+            cv.deleteLater()
+
+            # 9. Panda3D / Ursina Python 3D game projects must be detected as native Python GUI
+            p3d_dir = os.path.join(ws, "panda_game")
+            os.makedirs(p3d_dir, exist_ok=True)
+            with open(os.path.join(p3d_dir, "main.py"), "w", encoding="utf-8") as f:
+                f.write("from direct.showbase.ShowBase import ShowBase\nclass Game(ShowBase):\n    pass\n")
+            spec_p3d = detect_native_gui_project(p3d_dir)
+            self.assertIsNotNone(spec_p3d)
+            self.assertEqual(spec_p3d["kind"], "python_gui")
+            self.assertEqual(spec_p3d["entry"], "main.py")
 
 
 if __name__ == "__main__":

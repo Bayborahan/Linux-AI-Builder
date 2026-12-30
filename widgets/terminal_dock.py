@@ -10,9 +10,10 @@ import re
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTextEdit, QStackedWidget, QFrame, QApplication
 )
-from PyQt6.QtCore import QSocketNotifier, Qt, pyqtSignal
+from PyQt6.QtCore import QSocketNotifier, Qt, pyqtSignal, QTimer
 from PyQt6.QtGui import QFont, QTextCursor
 from core.env_utils import clean_subprocess_env
+from core.error_parser import UniversalErrorParser
 from core.settings_manager import settings
 from core.i18n import i18n
 from ui.icons import get_svg_icon
@@ -20,15 +21,23 @@ from ui.icons import get_svg_icon
 
 class TerminalSession(QWidget):
     error_detected = pyqtSignal(str)
+    console_error_detected = pyqtSignal(str, str, str, int)  # level, message, file_path, line
 
     def __init__(self, start_dir, font_size, parent=None):
         super().__init__(parent)
         self._cleaned_up = False
-        self._recent_chunks = collections.deque(maxlen=40)
+        self._recent_chunks = collections.deque(maxlen=60)
+        self._pending_error_buf = ""
+        self.project_dir = start_dir or ""
         self.master_fd = None
         self.proc = None
         self.pid = 0
         self.notifier = None
+
+        self._err_flush_timer = QTimer(self)
+        self._err_flush_timer.setSingleShot(True)
+        self._err_flush_timer.setInterval(260)
+        self._err_flush_timer.timeout.connect(self._flush_terminal_errors)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -95,6 +104,10 @@ class TerminalSession(QWidget):
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        try:
+            self._err_flush_timer.stop()
+        except Exception:
+            pass
         self._disable_pty_stream()
 
         proc = self.proc
@@ -180,8 +193,9 @@ class TerminalSession(QWidget):
                     self._append_ansi("\n[Terminal oturumu sonlandı]\n")
                     return
                 text = data.decode("utf-8", errors="replace")
-                self._append_ansi(text)
-                self._inspect_terminal_errors(text)
+                cleaned = self._append_ansi(text)
+                if cleaned:
+                    self._inspect_terminal_errors(cleaned)
             except OSError:
                 self._disable_pty_stream()
                 if self.proc is not None:
@@ -191,21 +205,28 @@ class TerminalSession(QWidget):
                         pass
                 self._append_ansi("\n[Terminal oturumu sonlandı]\n")
 
-    def _inspect_terminal_errors(self, text):
-        error_patterns = [
-            "Traceback (most recent call last):",
-            "ModuleNotFoundError:",
-            "ImportError:",
-            "SyntaxError:",
-            "fatal error:",
-            "error: ",
-            "undefined reference to",
-            "Command not found",
-            "FAILED:"
-        ]
-        if any(pat in text for pat in error_patterns):
-            recent_text = "".join(self._recent_chunks)[-1200:]
+    def _inspect_terminal_errors(self, cleaned_text):
+        if not cleaned_text:
+            return
+        self._pending_error_buf = (self._pending_error_buf + cleaned_text)[-8000:]
+        if UniversalErrorParser.is_error_or_warn(cleaned_text) or self._err_flush_timer.isActive():
+            self._err_flush_timer.start()
+
+    def _flush_terminal_errors(self):
+        buf = self._pending_error_buf
+        self._pending_error_buf = ""
+        if not buf or not buf.strip():
+            return
+        proj_dir = self.project_dir or settings.get("last_project_path", "")
+        parsed = UniversalErrorParser.extract_errors_from_output(buf, project_dir=proj_dir, source_tag="TERMINAL")
+        if not parsed:
+            return
+        has_err = any(item["level"] == "error" for item in parsed)
+        if has_err:
+            recent_text = "".join(self._recent_chunks)[-1600:]
             self.error_detected.emit(recent_text)
+        for item in parsed[:10]:
+            self.console_error_detected.emit(item["level"], item["message"], item["file"], item["line"])
 
     def _append_ansi(self, text):
         cleaned = re.sub(r'\x1b\]133;[^\x07\x1b]*(\x07|\x1b\\)?', '', text)
@@ -218,7 +239,7 @@ class TerminalSession(QWidget):
         cleaned = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', cleaned)
 
         if not cleaned:
-            return
+            return ""
 
         self._recent_chunks.append(cleaned)
         cursor = self.terminal_view.textCursor()
@@ -226,6 +247,7 @@ class TerminalSession(QWidget):
         cursor.insertText(cleaned)
         self.terminal_view.setTextCursor(cursor)
         self.terminal_view.ensureCursorVisible()
+        return cleaned
 
     def send_command(self, cmd_str):
         if self._cleaned_up or self.master_fd is None:
@@ -297,6 +319,7 @@ class TerminalSession(QWidget):
 class NativeTerminalDock(QWidget):
     close_requested = pyqtSignal()
     fix_terminal_error_requested = pyqtSignal(str)
+    console_error_detected = pyqtSignal(str, str, str, int)  # level, message, file_path, line
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -304,6 +327,7 @@ class NativeTerminalDock(QWidget):
         self.tab_widgets = []
         self._session_counter = 0
         self.last_detected_error_text = ""
+        self.current_project_dir = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -371,13 +395,21 @@ class NativeTerminalDock(QWidget):
             btn_x.setToolTip(i18n.t("term_close_tab"))
 
     def _get_start_dir(self):
+        if self.current_project_dir and os.path.exists(self.current_project_dir):
+            return self.current_project_dir
         last_proj = settings.get("last_project_path", "")
         return last_proj if (last_proj and os.path.exists(last_proj)) else os.path.expanduser("~")
+
+    def set_project_dir(self, path):
+        self.current_project_dir = os.path.abspath(path) if (path and os.path.exists(path)) else ""
+        for s in self.sessions:
+            s.project_dir = self.current_project_dir
 
     def add_session(self):
         self._session_counter += 1
         session = TerminalSession(self._get_start_dir(), self.font_size, self)
         session.error_detected.connect(self._on_error_detected)
+        session.console_error_detected.connect(self.console_error_detected.emit)
         self.sessions.append(session)
         self.stack.addWidget(session)
 

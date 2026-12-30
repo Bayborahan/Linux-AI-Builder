@@ -45,11 +45,18 @@ class ProjectRunner:
         if "main.c" in files:
             return "terminal", "gcc main.c -o app && ./app"
 
-        # 5. Python Projesi (main.py, app.py)
+        # 5. Python Projesi (main.py, app.py — varsa projenin kendi venv'ini kullan)
+        py_cmd = "python3"
+        for rel_py in ("venv/bin/python", ".venv/bin/python", "env/bin/python"):
+            cand_py = os.path.join(project_dir, rel_py)
+            if os.path.isfile(cand_py) and os.access(cand_py, os.X_OK):
+                py_cmd = f"./{rel_py}"
+                break
+
         if "main.py" in files:
-            return "terminal", "python3 main.py"
+            return "terminal", f"{py_cmd} main.py"
         if "app.py" in files:
-            return "terminal", "python3 app.py"
+            return "terminal", f"{py_cmd} app.py"
 
         # 6. Node / npm Projesi (package.json)
         if "package.json" in files:
@@ -59,9 +66,17 @@ class ProjectRunner:
         if any(f.endswith((".html", ".php", ".tsx", ".jsx")) for f in files):
             return "preview", "__RELOAD_PREVIEW__"
 
-        # Python genel fallback
+        # 8. Python / Ruby / Shell genel fallback
         py_files = [f for f in files if f.endswith(".py")]
         if py_files:
-            return "terminal", f"python3 {shlex.quote(py_files[0])}"
+            return "terminal", f"{py_cmd} {shlex.quote(py_files[0])}"
+
+        rb_files = [f for f in files if f.endswith(".rb")]
+        if rb_files:
+            return "terminal", f"ruby {shlex.quote(rb_files[0])}"
+
+        sh_files = [f for f in files if f.endswith(".sh")]
+        if sh_files:
+            return "terminal", f"bash {shlex.quote(sh_files[0])}"
 
         return "terminal", "echo '⚡ Proje çalıştırıldı: ' && ls -la"

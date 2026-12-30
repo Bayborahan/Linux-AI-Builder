@@ -1,3 +1,4 @@
+import html
 import os
 import shlex
 from PyQt6.QtWidgets import (
@@ -21,6 +22,7 @@ from core.preview_server import preview_server
 from core.settings_manager import settings
 from core.i18n import i18n
 from core.diagnostics import ProjectDiagnosticsEngine
+from core.error_parser import UniversalErrorParser
 from ui.icons import get_svg_icon
 
 INSPECTOR_JS = """
@@ -152,6 +154,7 @@ class WorkspaceArea(QWidget):
 
         self.terminal_dock = NativeTerminalDock()
         self.terminal_dock.close_requested.connect(self.toggle_terminal)
+        self.terminal_dock.console_error_detected.connect(self._on_structured_console_error)
         self.editor_terminal_splitter.addWidget(self.terminal_dock)
 
         saved_et = settings.get("splitter_editor_terminal_sizes", [600, 220])
@@ -171,7 +174,7 @@ class WorkspaceArea(QWidget):
 
         self.console_view = ConsoleViewWidget()
         self.console_view.fix_error_requested.connect(self.fix_error_requested.emit)
-        self.console_view.jump_to_line_requested.connect(self._on_jump_to_console_line)
+        self.console_view.jump_to_location_requested.connect(self._on_jump_to_console_location)
         self.console_view.logs_cleared.connect(self._on_console_cleared)
         self.views_stack.addWidget(self.console_view)
 
@@ -189,9 +192,11 @@ class WorkspaceArea(QWidget):
         i18n.language_changed.connect(self.retranslate_ui)
 
         if self.file_explorer.current_project_dir:
+            self.terminal_dock.set_project_dir(self.file_explorer.current_project_dir)
             self.plan_view.set_project_dir(self.file_explorer.current_project_dir)
             self.timeline_view.set_project_dir(self.file_explorer.current_project_dir)
             self.editor_tabs.update_git_branch(self.file_explorer.current_project_dir)
+            QTimer.singleShot(350, self.run_project_diagnostics)
 
         QTimer.singleShot(100, self._warmup_web_engine)
 
@@ -408,6 +413,7 @@ class WorkspaceArea(QWidget):
 
         self.native_preview = NativePreviewWidget()
         self.native_preview.runtime_log_signal.connect(self._on_console_message)
+        self.native_preview.console_error_detected.connect(self._on_structured_console_error)
         self.native_preview.app_crashed_signal.connect(self._on_native_app_crashed)
         self.preview_mode_stack.addWidget(self.native_preview)
 
@@ -486,11 +492,12 @@ class WorkspaceArea(QWidget):
             self.txt_preview_url.setReadOnly(not is_web)
 
     def _on_native_app_crashed(self, summary):
-        if summary:
-            self.current_preview_errors.append(f"[Native GUI] {summary[:300]}")
-            self.console_view.add_log("error", f"[NATIVE_CRASH] {summary[:260]}", 1)
-            self.total_errors += 1
-            self.error_count_changed.emit(self.total_errors)
+        if summary and not any(summary[:80] in e for e in self.current_preview_errors):
+            proj_dir = self.file_explorer.current_project_dir
+            fp, ln = UniversalErrorParser.extract_file_and_line(summary, proj_dir)
+            self._on_structured_console_error("error", f"[NATIVE_CRASH] {summary[:400]}", fp, ln)
+        if self.current_preview_errors:
+            QTimer.singleShot(300, self._broadcast_errors_if_any)
 
     def _reset_preview_to_root(self):
         """Tarayıcıyı 404'ten kurtarıp projenin kök sayfasına sıfırlar."""
@@ -599,6 +606,18 @@ class WorkspaceArea(QWidget):
         self._static_syntax_issues = []
         self.error_count_changed.emit(0)
 
+    def _on_structured_console_error(self, level, message, file_path="", line=0):
+        added = self.console_view.add_log(level, message, line=line, file_path=file_path)
+        if added and level in ("error", "warn"):
+            self.total_errors += 1
+            self.error_count_changed.emit(self.total_errors)
+            loc = f"{file_path}:{line} — " if file_path else (f"(Line: {line}) " if line > 0 else "")
+            entry = f"{loc}{message}"
+            if entry not in self.current_preview_errors:
+                self.current_preview_errors.append(entry)
+                if len(self.current_preview_errors) > 40:
+                    self.current_preview_errors = self.current_preview_errors[-40:]
+
     def _on_console_message(self, level, message, line):
         if message.startswith("__INSPECTED_ELEMENT__:"):
             snippet = message.replace("__INSPECTED_ELEMENT__:", "")
@@ -607,43 +626,99 @@ class WorkspaceArea(QWidget):
             self.inspect_element_selected.emit(snippet)
             return
 
-        added = self.console_view.add_log(level, message, line)
+        proj_dir = self.file_explorer.current_project_dir
+        fp, parsed_ln = UniversalErrorParser.extract_file_and_line(message, proj_dir)
+        eff_line = line if line > 0 else parsed_ln
+        added = self.console_view.add_log(level, message, line=eff_line, file_path=fp)
         if added and level in ("error", "warn"):
             self.total_errors += 1
             self.error_count_changed.emit(self.total_errors)
-            self.current_preview_errors.append(f"{message} (Line: {line})")
+            loc = f" ({fp}:{eff_line})" if fp else (f" (Line: {eff_line})" if eff_line > 0 else "")
+            self.current_preview_errors.append(f"{message}{loc}")
 
-    def _on_jump_to_console_line(self, line):
+    def _resolve_console_file_path(self, file_path):
+        proj_dir = self.file_explorer.current_project_dir
+        if file_path:
+            if os.path.isabs(file_path) and os.path.isfile(file_path):
+                return file_path
+            if proj_dir and os.path.isdir(proj_dir):
+                cand = os.path.normpath(os.path.join(proj_dir, file_path.lstrip("/")))
+                if os.path.isfile(cand):
+                    return cand
+                base = os.path.basename(file_path)
+                found = UniversalErrorParser._find_basename_in_project(os.path.realpath(proj_dir), base)
+                if found:
+                    return os.path.join(proj_dir, found)
+        if self.editor_tabs.current_active_path and os.path.isfile(self.editor_tabs.current_active_path):
+            return self.editor_tabs.current_active_path
+        if proj_dir and os.path.isdir(proj_dir):
+            for f in ("main.py", "app.py", "script.js", "index.html", "App.tsx", "main.cpp", "main.c", "src/main.rs", "main.go"):
+                cand = os.path.join(proj_dir, f)
+                if os.path.isfile(cand):
+                    return cand
+        return ""
+
+    def _on_jump_to_console_location(self, file_path, line):
         main_win = self.window()
         if hasattr(main_win, "segmented_tabs"):
             main_win.segmented_tabs.set_current_index(0)
         self.set_active_tab("code")
+        target = self._resolve_console_file_path(file_path)
+        if target:
+            self.editor_tabs.goto_line(target, max(1, line))
 
-        active_f = self.editor_tabs.current_active_path
-        if not active_f:
-            proj_dir = self.file_explorer.current_project_dir
-            if proj_dir and os.path.isdir(proj_dir):
-                for f in ["script.js", "index.html", "App.tsx", "main.py"]:
-                    cand = os.path.join(proj_dir, f)
-                    if os.path.exists(cand):
-                        active_f = cand
-                        break
-        if active_f:
-            self.editor_tabs.goto_line(active_f, line)
+    def _on_jump_to_console_line(self, line):
+        self._on_jump_to_console_location("", line)
 
-    def _on_editor_file_saved(self, file_path):
-        issues = ProjectDiagnosticsEngine.audit_file(file_path)
+    def run_project_diagnostics(self, project_dir=None, clear_existing=False):
+        """Projedeki tüm desteklenen dosyaların statik sentaks denetimini çalıştırır ve Konsol'a yansıtır."""
+        proj_dir = project_dir or self.file_explorer.current_project_dir
+        if not proj_dir or not os.path.isdir(proj_dir):
+            return []
+        if clear_existing:
+            self.console_view.clear_logs(emit_signal=False)
+            self.current_preview_errors = []
+            self.total_errors = 0
+
+        issues = ProjectDiagnosticsEngine.audit_entire_project(proj_dir)
         self._static_syntax_issues = list(issues)
         added_cnt = 0
         for iss in issues:
-            if self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+            msg = f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}"
+            if self.console_view.add_log(iss["level"], msg, iss["line"], file_path=iss["file"]):
                 added_cnt += 1
-            self.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
+            entry = f"{iss['file']} (Line {iss['line']}): {iss['message']}"
+            if entry not in self.current_preview_errors:
+                self.current_preview_errors.append(entry)
+        if clear_existing:
+            self.total_errors = added_cnt
+            self.error_count_changed.emit(self.total_errors)
+        elif added_cnt:
+            self.total_errors += added_cnt
+            self.error_count_changed.emit(self.total_errors)
+        return issues
+
+    def _on_editor_file_saved(self, file_path):
+        proj_dir = self.file_explorer.current_project_dir
+        if proj_dir and os.path.isdir(proj_dir):
+            issues = ProjectDiagnosticsEngine.audit_entire_project(proj_dir)
+        else:
+            issues = ProjectDiagnosticsEngine.audit_file(file_path)
+        self._static_syntax_issues = list(issues)
+        added_cnt = 0
+        for iss in issues:
+            if self.console_view.add_log(
+                iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"], file_path=iss["file"]
+            ):
+                added_cnt += 1
+            entry = f"{iss['file']} (Line {iss['line']}): {iss['message']}"
+            if entry not in self.current_preview_errors:
+                self.current_preview_errors.append(entry)
         if added_cnt:
             self.total_errors += added_cnt
             self.error_count_changed.emit(self.total_errors)
 
-        if file_path.endswith((".html", ".css", ".js", ".jsx", ".tsx", ".ts", ".php", ".py", ".pyw", ".c", ".cpp", ".cc", ".h", ".hpp", ".rs")):
+        if file_path.endswith((".html", ".css", ".js", ".jsx", ".tsx", ".ts", ".php", ".py", ".pyw", ".c", ".cpp", ".cc", ".h", ".hpp", ".rs", ".go", ".sh", ".rb")):
             self._preview_dirty = True
             if self.preview_panel.isVisible() or self.is_split_view:
                 self.reload_preview()
@@ -651,23 +726,37 @@ class WorkspaceArea(QWidget):
     def reload_preview(self):
         self._reload_timer.start()
 
+    @staticmethod
+    def _has_any_web_sources(project_dir):
+        ignored = {".git", "venv", ".venv", "env", "node_modules", "__pycache__", ".snapshots", "dist", "build", "target"}
+        for root, dirs, files in os.walk(project_dir):
+            dirs[:] = [d for d in dirs if d not in ignored]
+            for f in files:
+                if f.lower().endswith((".html", ".htm", ".jsx", ".tsx", ".js", ".ts", ".php")):
+                    return True
+        return False
+
     def _do_reload_preview(self, force_root_navigate=False):
         if not self.preview_panel.isVisible() and not self.is_split_view:
             self._preview_dirty = True
             return
 
         self._preview_dirty = False
+        proj_dir = self.file_explorer.current_project_dir
         self.console_view.clear_logs(emit_signal=False)
         self.current_preview_errors = []
         self.total_errors = 0
-        # Kayıt anında yakalanan statik sentaks hatalarını önizleme yenilemesinde kaybetme
+        # Önizleme her açıldığında/yenilendiğinde proje genelinde taze statik sentaks denetimi yap
+        if proj_dir and os.path.isdir(proj_dir):
+            self._static_syntax_issues = ProjectDiagnosticsEngine.audit_entire_project(proj_dir)
         for iss in list(self._static_syntax_issues):
-            if self.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+            if self.console_view.add_log(
+                iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"], file_path=iss["file"]
+            ):
                 self.total_errors += 1
             self.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
         self.error_count_changed.emit(self.total_errors)
 
-        proj_dir = self.file_explorer.current_project_dir
         if proj_dir and os.path.exists(proj_dir):
             proj_type = PreviewBundler.detect_project_type(proj_dir)
             has_root_index_html = os.path.isfile(os.path.join(proj_dir, "index.html"))
@@ -682,6 +771,44 @@ class WorkspaceArea(QWidget):
                 if hasattr(self, "txt_preview_url"):
                     self.txt_preview_url.setText(f"native://{native_spec.get('entry', '')}")
                 self.native_preview.launch_project(proj_dir, native_spec)
+                return
+
+            if proj_type == "generic" and not self._has_any_web_sources(proj_dir):
+                preview_server.stop_server()
+                if self.preview_mode == "native":
+                    self.native_preview.stop_preview()
+                self.preview_mode = "web"
+                self._set_preview_toolbar_mode("web")
+                self.preview_mode_stack.setCurrentWidget(self.preview_stage)
+                self.preview_stage.show()
+                self.web_engine.show()
+                if hasattr(self, "txt_preview_url"):
+                    self.txt_preview_url.setText("cli://terminal")
+                is_en = (i18n.current_lang == "en")
+                err_hint = ""
+                if self._static_syntax_issues:
+                    first_iss = self._static_syntax_issues[0]
+                    safe_f = html.escape(str(first_iss.get('file', '')))
+                    safe_m = html.escape(str(first_iss.get('message', '')))
+                    err_hint = (
+                        f"<div style='margin-top:14px;padding:10px 14px;border-radius:8px;background:#450a0a;border:1px solid #dc2626;color:#fca5a5;font-family:monospace;font-size:12px;'>"
+                        f"⚠️ {len(self._static_syntax_issues)} {'syntax issue(s) found — check Console & Problems' if is_en else 'sentaks hatası tespit edildi — Konsol & Sorunlar sekmesini kontrol edin'}<br>"
+                        f"{safe_f}:{first_iss['line']} — {safe_m}"
+                        f"</div>"
+                    )
+                title = "Terminal / CLI Project" if is_en else "Terminal / CLI Projesi"
+                desc = (
+                    "This project does not have a web HTML or detected desktop GUI entry point. Click ▶ Run in the top bar to run it in the Terminal (all errors are automatically captured in Console & Problems)."
+                    if is_en else
+                    "Bu projede web (HTML) veya desteklenen bir masaüstü GUI giriş noktası bulunamadı. Çalıştırmak için üst çubuktaki ▶ Çalıştır düğmesini kullanın (tüm terminal hataları otomatik olarak Konsol & Sorunlar sekmesine düşer)."
+                )
+                self.web_engine.setHtml(
+                    f"<html><body style='background:#0c0c0e;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>"
+                    f"<div style='max-width:480px;text-align:center;padding:24px;border:1px solid #27272a;border-radius:12px;background:#141418;'>"
+                    f"<h3 style='margin:0 0 8px 0;color:#38bdf8;'>⚡ {title}</h3>"
+                    f"<p style='margin:0;color:#94a3b8;font-size:13px;line-height:1.5;'>{desc}</p>"
+                    f"{err_hint}</div></body></html>"
+                )
                 return
 
             if self.preview_mode == "native":
@@ -744,14 +871,17 @@ class WorkspaceArea(QWidget):
         self.current_loaded_url = ""
         self._last_preview_proj_dir = ""
         self._static_syntax_issues = []
+        self.terminal_dock.set_project_dir(project_path)
         self.terminal_dock.send_command(f"cd {shlex.quote(project_path)} && clear\n")
         self.plan_view.set_project_dir(project_path)
         self.timeline_view.set_project_dir(project_path)
         self.editor_tabs.update_git_branch(project_path)
+        self.run_project_diagnostics(project_path, clear_existing=True)
         if self.preview_panel.isVisible() or self.is_split_view:
             self.reload_preview()
 
     def _on_project_closed(self):
+        self.terminal_dock.set_project_dir("")
         self.terminal_dock.send_command('cd ~ && clear\n')
         self.editor_tabs.close_all_tabs()
         self.editor_tabs.update_git_branch("")

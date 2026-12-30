@@ -1,3 +1,4 @@
+import os
 import re
 from datetime import datetime
 from PyQt6.QtWidgets import (
@@ -12,11 +13,13 @@ from ui.icons import get_svg_icon
 class ConsoleLogCard(QFrame):
     fix_requested = pyqtSignal(str)
     goto_line_requested = pyqtSignal(int)
+    goto_location_requested = pyqtSignal(str, int)
 
-    def __init__(self, level, message, line=0, timestamp="", count=1, parent=None):
+    def __init__(self, level, message, line=0, timestamp="", count=1, file_path="", parent=None):
         super().__init__(parent)
         self.level = level
         self.raw_message = message
+        self.file_path = str(file_path or "").strip()
         self.line = line
         self.count = count
         self.timestamp = timestamp or datetime.now().strftime("%H:%M:%S")
@@ -92,6 +95,46 @@ class ConsoleLogCard(QFrame):
             self.tag_style_dark = "background: #991b1b; color: #fecaca;"
             self.tag_style_light = "background: #fee2e2; color: #991b1b;"
             clean_msg = message.replace("[SYNTAX_ERROR]", "").strip()
+        elif "[TERMINAL]" in message:
+            self.tag_key = "console_tag_terminal"
+            if level == "warn":
+                self.border_col = "#f59e0b"
+                self.bg_col_dark = "rgba(120, 53, 15, 0.28)"
+                self.bg_col_light = "#fffbeb"
+                self.icon_name = "alert_triangle"
+                self.icon_color = "#f59e0b"
+                self.tag_style_dark = "background: #78350f; color: #fde68a;"
+                self.tag_style_light = "background: #fef3c7; color: #b45309;"
+            else:
+                self.border_col = "#ea580c"
+                self.bg_col_dark = "rgba(124, 45, 18, 0.35)"
+                self.bg_col_light = "#fff7ed"
+                self.icon_name = "terminal"
+                self.icon_color = "#fb923c"
+                self.tag_style_dark = "background: #9a3412; color: #fed7aa;"
+                self.tag_style_light = "background: #ffedd5; color: #9a3412;"
+            clean_msg = message.replace("[TERMINAL]", "").strip()
+        elif "[NATIVE_BUILD_ERROR]" in message:
+            self.tag_key = "console_tag_build"
+            self.border_col = "#dc2626"
+            self.bg_col_dark = "rgba(127, 29, 29, 0.4)"
+            self.bg_col_light = "#fef2f2"
+            self.icon_name = "alert_circle"
+            self.icon_color = "#f87171"
+            self.tag_style_dark = "background: #991b1b; color: #fecaca;"
+            self.tag_style_light = "background: #fee2e2; color: #991b1b;"
+            clean_msg = message.replace("[NATIVE_BUILD_ERROR]", "").strip()
+        elif "[RUNTIME_ERROR]" in message or "[NATIVE_CRASH]" in message:
+            self.tag_key = "console_tag_runtime"
+            if level != "warn":
+                self.border_col = "#ef4444"
+                self.bg_col_dark = "rgba(69, 10, 10, 0.42)"
+                self.bg_col_light = "#fef2f2"
+                self.icon_name = "alert_circle"
+                self.icon_color = "#f87171"
+                self.tag_style_dark = "background: #7f1d1d; color: #fecaca;"
+                self.tag_style_light = "background: #fee2e2; color: #b91c1c;"
+            clean_msg = re.sub(r'\[(?:RUNTIME_ERROR|NATIVE_CRASH)\]', '', message).strip()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 6)
@@ -118,12 +161,14 @@ class ConsoleLogCard(QFrame):
         top_h.addWidget(self.lbl_count)
 
         self.btn_goto = None
-        if line > 0:
-            btn_goto_text = i18n.t("console_btn_goto").replace("{line}", str(line))
+        if line > 0 or self.file_path:
+            btn_goto_text = self._format_goto_label()
             self.btn_goto = QPushButton(btn_goto_text)
+            if self.file_path:
+                self.btn_goto.setToolTip(f"{self.file_path}:{max(1, line)}")
             self.btn_goto.setCursor(Qt.CursorShape.PointingHandCursor)
             self.btn_goto.setStyleSheet("background: transparent; color: #0284c7; font-size: 10.5px; font-family: monospace; border: none; text-decoration: underline;")
-            self.btn_goto.clicked.connect(lambda: self.goto_line_requested.emit(self.line))
+            self.btn_goto.clicked.connect(self._on_goto_clicked)
             top_h.addWidget(self.btn_goto)
 
         top_h.addStretch()
@@ -181,10 +226,21 @@ class ConsoleLogCard(QFrame):
         if self.btn_goto:
             self.btn_goto.setStyleSheet(f"background: transparent; color: {goto_fg}; font-size: 10.5px; font-family: monospace; border: none; text-decoration: underline;")
 
+    def _format_goto_label(self):
+        if self.file_path:
+            base = os.path.basename(self.file_path)
+            return f"{base}:{self.line} ↗" if self.line > 0 else f"{base} ↗"
+        return i18n.t("console_btn_goto").replace("{line}", str(self.line))
+
+    def _on_goto_clicked(self):
+        target_line = max(1, self.line)
+        self.goto_location_requested.emit(self.file_path, target_line)
+        self.goto_line_requested.emit(target_line)
+
     def retranslate_ui(self):
         self.lbl_tag.setText(f" {i18n.t(self.tag_key)} ")
         if self.btn_goto:
-            self.btn_goto.setText(i18n.t("console_btn_goto").replace("{line}", str(self.line)))
+            self.btn_goto.setText(self._format_goto_label())
         if self.btn_fix:
             self.btn_fix.setText(f" {i18n.t('console_btn_fix')}")
         if self.btn_deep_fix:
@@ -196,21 +252,25 @@ class ConsoleLogCard(QFrame):
         self.lbl_count.show()
 
     def _on_fix_clicked(self):
+        loc_en = f"\nFile: {self.file_path}\nLine: {self.line}" if self.file_path else f"\nLine: {self.line}"
+        loc_tr = f"\nDosya: {self.file_path}\nSatır: {self.line}" if self.file_path else f"\nSatır: {self.line}"
         if i18n.current_lang == "en":
-            prompt = f"Analyze and fix the following error/issue in the project:\n```text\n{self.raw_message}\nLine: {self.line}\n```"
+            prompt = f"Analyze and fix the following error/issue in the project:\n```text\n{self.raw_message}{loc_en}\n```"
         else:
-            prompt = f"Aşağıdaki sorunu/hatayı incele ve projeyi düzelterek çöz:\n```text\n{self.raw_message}\nSatır: {self.line}\n```"
+            prompt = f"Aşağıdaki sorunu/hatayı incele ve projeyi düzelterek çöz:\n```text\n{self.raw_message}{loc_tr}\n```"
         self.fix_requested.emit(prompt)
 
     def _on_deep_fix_clicked(self):
+        loc_en = f"\nFile: {self.file_path}\nLine: {self.line}" if self.file_path else f"\nLine: {self.line}"
+        loc_tr = f"\nDosya: {self.file_path}\nSatır: {self.line}" if self.file_path else f"\nSatır: {self.line}"
         if i18n.current_lang == "en":
             prompt = (
-                f"Perform a deep root-cause analysis and fix the following issue architecturally:\n```text\n{self.raw_message}\nLine: {self.line}\n```\n"
+                f"Perform a deep root-cause analysis and fix the following issue architecturally:\n```text\n{self.raw_message}{loc_en}\n```\n"
                 "Fix the underlying data flow, styling, and references cleanly instead of applying a temporary band-aid."
             )
         else:
             prompt = (
-                f"Aşağıdaki sorunu derinlemesine analiz et ve mimari düzeyde sağlamlaştır:\n```text\n{self.raw_message}\nSatır: {self.line}\n```\n"
+                f"Aşağıdaki sorunu derinlemesine analiz et ve mimari düzeyde sağlamlaştır:\n```text\n{self.raw_message}{loc_tr}\n```\n"
                 "Geçici bir yama yerine bileşenin veri akışını, stilini ve referanslarını kökten düzelt."
             )
         self.fix_requested.emit(prompt)
@@ -219,6 +279,7 @@ class ConsoleLogCard(QFrame):
 class ConsoleViewWidget(QWidget):
     fix_error_requested = pyqtSignal(str)
     jump_to_line_requested = pyqtSignal(int)
+    jump_to_location_requested = pyqtSignal(str, int)
     logs_cleared = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -334,23 +395,27 @@ class ConsoleViewWidget(QWidget):
         self._style_filter_btn(self.btn_info, f_type == "info")
         self._apply_filter()
 
-    def add_log(self, level, message, line=0):
+    def add_log(self, level, message, line=0, file_path=""):
         raw_msg = str(message or "")
         stripped = raw_msg.strip()
         if not stripped:
             return False
-        first_line = stripped.splitlines()[0]
-        err_key = f"{level}_{first_line}_{line}"
+        msg_lines = stripped.splitlines()
+        first_line = msg_lines[0]
+        last_line = msg_lines[-1] if len(msg_lines) > 1 else ""
+        norm_fp = str(file_path or "").strip()
+        err_key = f"{level}_{norm_fp}_{line}_{first_line}_{last_line}"
         if level in ("error", "warn") and err_key in self.seen_error_map:
             self.seen_error_map[err_key]["card"].increment_count()
             return False
 
         ts = datetime.now().strftime("%H:%M:%S")
-        card = ConsoleLogCard(level, raw_msg, line, timestamp=ts)
+        card = ConsoleLogCard(level, raw_msg, line, timestamp=ts, file_path=norm_fp)
         card.fix_requested.connect(self.fix_error_requested.emit)
         card.goto_line_requested.connect(self.jump_to_line_requested.emit)
+        card.goto_location_requested.connect(self.jump_to_location_requested.emit)
 
-        log_item = {"level": level, "message": raw_msg, "line": line, "card": card}
+        log_item = {"level": level, "message": raw_msg, "line": line, "file": norm_fp, "card": card}
         if level in ("error", "warn"):
             self.seen_error_map[err_key] = log_item
 
@@ -389,7 +454,11 @@ class ConsoleViewWidget(QWidget):
             log["card"].setVisible(matches_level and matches_query)
 
     def _fix_all_errors(self):
-        criticals = [f"- {l['message']} (Line: {l['line']})" for l in self.logs if l["level"] in ("error", "warn")]
+        criticals = []
+        for l in self.logs:
+            if l["level"] in ("error", "warn"):
+                loc = f" ({l['file']}:{l['line']})" if l.get("file") else (f" (Line: {l['line']})" if l["line"] > 0 else "")
+                criticals.append(f"- {l['message']}{loc}")
         if not criticals:
             return
         if i18n.current_lang == "en":

@@ -336,7 +336,107 @@ class ProjectDiagnosticsEngine:
             except Exception:
                 pass
 
-        if ext in ("js", "mjs", "ts", "jsx", "tsx", "c", "cpp", "cc", "ino", "rs", "go", "java") and not issues:
+        elif ext in ("sh", "bash"):
+            if shutil.which("bash"):
+                try:
+                    res = subprocess.run(
+                        ["bash", "-n", full_path],
+                        capture_output=True, text=True, timeout=5,
+                        env=clean_subprocess_env(),
+                    )
+                    if res.returncode != 0:
+                        raw_out = (res.stderr or res.stdout or "").strip()
+                        if raw_out and "error while loading shared libraries" not in raw_out:
+                            err_line = 1
+                            m = re.search(r'line\s+(\d+)', raw_out)
+                            if m:
+                                err_line = int(m.group(1))
+                            first_line = raw_out.splitlines()[0]
+                            issues.append({
+                                "level": "error",
+                                "category": "syntax",
+                                "file": filename,
+                                "line": err_line,
+                                "message": f"Shell Sentaks Hatası: {first_line}"
+                            })
+                except Exception:
+                    pass
+
+        elif ext == "go" and shutil.which("gofmt"):
+            try:
+                res = subprocess.run(
+                    ["gofmt", "-e", full_path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5,
+                    env=clean_subprocess_env(),
+                )
+                if res.returncode != 0:
+                    raw_out = (res.stderr or "").strip()
+                    for line in raw_out.splitlines()[:2]:
+                        if not line.strip():
+                            continue
+                        err_line = 1
+                        lm = re.search(r':(\d+):(?:\d+:)?', line)
+                        if lm:
+                            err_line = int(lm.group(1))
+                        issues.append({
+                            "level": "error",
+                            "category": "syntax",
+                            "file": filename,
+                            "line": err_line,
+                            "message": f"Go Sentaks Hatası: {line.strip()}"
+                        })
+            except Exception:
+                pass
+
+        elif ext == "rb" and shutil.which("ruby"):
+            try:
+                res = subprocess.run(
+                    ["ruby", "-c", full_path],
+                    capture_output=True, text=True, timeout=5,
+                    env=clean_subprocess_env(),
+                )
+                if res.returncode != 0:
+                    raw_out = (res.stderr or res.stdout or "").strip()
+                    if raw_out and "error while loading shared libraries" not in raw_out:
+                        err_line = 1
+                        lm = re.search(r':(\d+):', raw_out)
+                        if lm:
+                            err_line = int(lm.group(1))
+                        issues.append({
+                            "level": "error",
+                            "category": "syntax",
+                            "file": filename,
+                            "line": err_line,
+                            "message": f"Ruby Sentaks Hatası: {raw_out.splitlines()[0]}"
+                        })
+            except Exception:
+                pass
+
+        elif ext in ("pl", "pm") and shutil.which("perl"):
+            try:
+                res = subprocess.run(
+                    ["perl", "-c", full_path],
+                    capture_output=True, text=True, timeout=5,
+                    env=clean_subprocess_env(),
+                )
+                if res.returncode != 0:
+                    raw_out = (res.stderr or res.stdout or "").strip()
+                    if raw_out and "error while loading shared libraries" not in raw_out:
+                        err_line = 1
+                        lm = re.search(r'line\s+(\d+)', raw_out)
+                        if lm:
+                            err_line = int(lm.group(1))
+                        issues.append({
+                            "level": "error",
+                            "category": "syntax",
+                            "file": filename,
+                            "line": err_line,
+                            "message": f"Perl Sentaks Hatası: {raw_out.splitlines()[0]}"
+                        })
+            except Exception:
+                pass
+
+        if ext in ("js", "mjs", "ts", "jsx", "tsx", "c", "cpp", "cc", "ino", "rs", "go", "java", "cs", "kt", "swift", "dart") and not issues:
             try:
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
@@ -355,7 +455,9 @@ class ProjectDiagnosticsEngine:
         ignored_dirs = {".git", "venv", ".venv", "env", "node_modules", "__pycache__", ".snapshots", "dist", "build", "target"}
         valid_exts = {
             ".py", ".pyw", ".php", ".json", ".c", ".cpp", ".cc", ".ino",
-            ".h", ".hpp", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".rs", ".go", ".java"
+            ".h", ".hpp", ".js", ".mjs", ".ts", ".jsx", ".tsx",
+            ".rs", ".go", ".java", ".cs", ".kt", ".swift", ".dart",
+            ".sh", ".bash", ".rb", ".pl", ".pm",
         }
 
         for root, dirs, files in os.walk(project_dir):

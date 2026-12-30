@@ -1052,7 +1052,9 @@ class ChatSidebarWidget(QWidget):
                 issues = ProjectDiagnosticsEngine.audit_entire_project(p_dir)
                 added_cnt = 0
                 for iss in issues:
-                    if workspace.console_view.add_log(iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"]):
+                    if workspace.console_view.add_log(
+                        iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"], file_path=iss["file"]
+                    ):
                         added_cnt += 1
                     workspace.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
                 if added_cnt:

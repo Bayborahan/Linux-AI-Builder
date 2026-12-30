@@ -11,6 +11,7 @@ from PyQt6.QtGui import QGuiApplication, QPixmap
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 
 from core.env_utils import clean_subprocess_env
+from core.error_parser import UniversalErrorParser
 from core.i18n import i18n
 from core.native_preview import (
     build_gui_launch_env,
@@ -126,6 +127,7 @@ class _XvfbMjpegWorker(QThread):
 
 class NativePreviewWidget(QWidget):
     runtime_log_signal = pyqtSignal(str, str, int)  # level, message, line
+    console_error_detected = pyqtSignal(str, str, str, int)  # level, message, file_path, line
     app_crashed_signal = pyqtSignal(str)
     _append_log_signal = pyqtSignal(int, str)
     _show_crash_signal = pyqtSignal(int, str)
@@ -315,7 +317,15 @@ class NativePreviewWidget(QWidget):
             self.lbl_info_headline.setText(f"❌ {i18n.t('native_preview_build_failed')}")
             self.surface_stack.setCurrentWidget(self.info_panel)
             err_msg = build_out or "Native build failed"
-            self.runtime_log_signal.emit("error", f"[NATIVE_BUILD_ERROR] {err_msg[:400]}", 1)
+            parsed_build = UniversalErrorParser.extract_errors_from_output(
+                err_msg, project_dir=self.current_project_dir, source_tag="NATIVE_BUILD_ERROR"
+            )
+            if parsed_build:
+                for item in parsed_build[:8]:
+                    self.console_error_detected.emit(item["level"], item["message"], item["file"], item["line"])
+            else:
+                fp, ln = UniversalErrorParser.extract_file_and_line(err_msg, self.current_project_dir)
+                self.console_error_detected.emit("error", f"[NATIVE_BUILD_ERROR] {err_msg[:600]}", fp, ln)
             self.app_crashed_signal.emit(err_msg)
             return
 
@@ -465,10 +475,29 @@ class NativePreviewWidget(QWidget):
         self._stop_log_ev = run_stop_ev
         proc_ref = self._app_proc
         cur_run_id = run_id
+        proj_dir_ref = self.current_project_dir
 
         def _read_logs():
             all_lines = []
             err_lines = []
+            pending_block = []
+            emitted_error = False
+
+            def _flush_pending():
+                nonlocal emitted_error
+                if not pending_block:
+                    return
+                block_txt = "\n".join(pending_block)
+                pending_block.clear()
+                parsed = UniversalErrorParser.extract_errors_from_output(
+                    block_txt, project_dir=proj_dir_ref, source_tag="RUNTIME_ERROR"
+                )
+                if parsed:
+                    for item in parsed[:8]:
+                        if item["level"] == "error":
+                            emitted_error = True
+                        self.console_error_detected.emit(item["level"], item["message"], item["file"], item["line"])
+
             try:
                 if proc_ref.stdout:
                     for raw_line in proc_ref.stdout:
@@ -476,25 +505,58 @@ class NativePreviewWidget(QWidget):
                             break
                         line = raw_line.rstrip("\r\n")
                         if not line:
+                            if pending_block:
+                                _flush_pending()
                             continue
                         all_lines.append(line)
                         self._append_log_signal.emit(cur_run_id, line)
-                        is_err = any(
-                            k in line for k in (
-                                "Traceback", "Error:", "Exception:", "Segmentation fault",
-                                "panic", "fatal", "ModuleNotFoundError", "ImportError", "SyntaxError"
-                            )
-                        )
-                        lvl = "error" if is_err else "info"
-                        if is_err:
+
+                        if pending_block:
+                            pending_block.append(line)
+                            # Traceback'in son exception satırı geldiyse bloğu hemen kapatıp gönder
+                            if (
+                                not line.startswith((" ", "\t"))
+                                and UniversalErrorParser.classify_line(line) == "error"
+                                and "Traceback (most recent call last):" not in line
+                            ) or len(pending_block) >= 24:
+                                err_lines.append(line)
+                                _flush_pending()
+                            continue
+
+                        if "Traceback (most recent call last):" in line or line.lstrip().startswith(("Exception in thread ", "panic:", "error[E")):
+                            pending_block.append(line)
                             err_lines.append(line)
-                        self.runtime_log_signal.emit(lvl, f"[NATIVE] {line}", 1)
+                            continue
+
+                        lvl = UniversalErrorParser.classify_line(line)
+                        if lvl in ("error", "warn"):
+                            err_lines.append(line)
+                            fp, ln = UniversalErrorParser.extract_file_and_line(line, proj_dir_ref)
+                            if lvl == "error":
+                                emitted_error = True
+                            self.console_error_detected.emit(lvl, f"[RUNTIME_ERROR] {line}", fp, ln)
+                        else:
+                            self.runtime_log_signal.emit("info", f"[NATIVE] {line}", 0)
+
+                _flush_pending()
                 rc = proc_ref.wait()
                 if not run_stop_ev.is_set():
                     self._app_exited_signal.emit(cur_run_id, rc)
                     if rc not in (0, -15, -9, 143):
-                        tail = "\n".join(all_lines[-20:]) if all_lines else f"Process exited with code {rc}"
-                        summary = "\n".join(err_lines[-6:]) if err_lines else tail
+                        tail = "\n".join(all_lines[-25:]) if all_lines else f"Process exited with code {rc}"
+                        summary = "\n".join(err_lines[-8:]) if err_lines else tail
+                        if not emitted_error:
+                            parsed_tail = UniversalErrorParser.extract_errors_from_output(
+                                tail, project_dir=proj_dir_ref, source_tag="NATIVE_CRASH"
+                            )
+                            if parsed_tail:
+                                for item in parsed_tail[:6]:
+                                    self.console_error_detected.emit(item["level"], item["message"], item["file"], item["line"])
+                            else:
+                                fp, ln = UniversalErrorParser.extract_file_and_line(tail, proj_dir_ref)
+                                self.console_error_detected.emit(
+                                    "error", f"[NATIVE_CRASH] (exit {rc}) {summary[:500]}", fp, ln
+                                )
                         self._show_crash_signal.emit(cur_run_id, tail)
                         self.app_crashed_signal.emit(summary)
             except Exception:
