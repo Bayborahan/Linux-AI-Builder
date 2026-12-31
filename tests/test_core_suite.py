@@ -960,6 +960,64 @@ class TestRegressionsV105(unittest.TestCase):
             self.assertIn("SİYAH", snap_rep)
             self.assertIn(black_png, reg_snap.pending_multimodal_files)
 
+    def test_archive_project_extraction_and_zip_slip_safety(self):
+        import io
+        import tarfile
+        import zipfile
+        from core.archive_utils import (
+            extract_archive_as_project,
+            is_archive_file,
+            strip_archive_extension,
+        )
+
+        self.assertTrue(is_archive_file("game.zip"))
+        self.assertTrue(is_archive_file("/tmp/app.tar.gz"))
+        self.assertTrue(is_archive_file("pack.rar"))
+        self.assertTrue(is_archive_file("pack.7z"))
+        self.assertFalse(is_archive_file("main.py"))
+        self.assertEqual(strip_archive_extension("my-game.tar.gz"), "my-game")
+        self.assertEqual(strip_archive_extension("demo.zip"), "demo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_base = os.path.join(tmp, "AI-Projects")
+            os.makedirs(ws_base, exist_ok=True)
+
+            # 1. ZIP with single root folder + Zip-Slip attack entry
+            zip_path = os.path.join(tmp, "demo-game.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("demo-game/index.html", "<h1>OK</h1>")
+                zf.writestr("demo-game/js/main.js", "console.log(1);")
+                zf.writestr("../../pwned_zipslip.txt", "BAD")
+
+            proj1 = extract_archive_as_project(zip_path, ws_base)
+            self.assertTrue(os.path.isfile(os.path.join(proj1, "index.html")))
+            self.assertTrue(os.path.isfile(os.path.join(proj1, "js", "main.js")))
+            # Flattened: no demo-game/demo-game double nesting
+            self.assertFalse(os.path.isdir(os.path.join(proj1, "demo-game")))
+            # Zip-Slip blocked
+            self.assertFalse(os.path.exists(os.path.join(tmp, "pwned_zipslip.txt")))
+
+            # Extracting same archive again creates unique sibling folder
+            proj2 = extract_archive_as_project(zip_path, ws_base)
+            self.assertNotEqual(proj1, proj2)
+            self.assertTrue(os.path.basename(proj2).startswith("demo-game-"))
+
+            # 2. TAR.GZ with symlink escape attempt
+            tar_path = os.path.join(tmp, "py-tool.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                payload = b"print('tar ok')\n"
+                ti = tarfile.TarInfo("py-tool/main.py")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+                sym = tarfile.TarInfo("py-tool/evil_link")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "/etc/hostname"
+                tf.addfile(sym)
+
+            proj_tar = extract_archive_as_project(tar_path, ws_base)
+            self.assertTrue(os.path.isfile(os.path.join(proj_tar, "main.py")))
+            self.assertFalse(os.path.exists(os.path.join(proj_tar, "evil_link")))
+
 
 if __name__ == "__main__":
     unittest.main()
