@@ -181,6 +181,8 @@ class MainWindow(QMainWindow):
             self.chat_panel.cleanup_workers()
         if hasattr(self, "flyout_menu") and hasattr(self.flyout_menu, "cleanup_workers"):
             self.flyout_menu.cleanup_workers()
+        if hasattr(self, "workspace") and hasattr(self.workspace, "cleanup_workers"):
+            self.workspace.cleanup_workers()
         self.workspace.native_preview.stop_preview()
         self.workspace.terminal_dock.close_all_sessions()
         preview_server.stop_server()

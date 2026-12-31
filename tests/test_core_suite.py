@@ -1055,6 +1055,95 @@ class TestRegressionsV105(unittest.TestCase):
                 en_keys = set(json.load(f_en).keys())
             self.assertEqual(tr_keys, en_keys, f"i18n mismatch: TR-EN={tr_keys - en_keys}, EN-TR={en_keys - tr_keys}")
 
+    def test_php_docroot_resolution_and_missing_php_detection(self):
+        from core.preview_server import LivePreviewServer, PHP_ROUTER_SCRIPT
+        with tempfile.TemporaryDirectory() as tmp:
+            # Nested phpBB3 folder with 0-byte config.php + install/app.php
+            nested = os.path.join(tmp, "phpBB3")
+            os.makedirs(os.path.join(nested, "install"), exist_ok=True)
+            with open(os.path.join(nested, "index.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'ok'; ?>")
+            with open(os.path.join(nested, "config.php"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(nested, "install", "app.php"), "w", encoding="utf-8") as f:
+                f.write("<?php echo 'installer'; ?>")
+
+            self.assertEqual(LivePreviewServer.resolve_php_docroot(tmp), os.path.abspath(nested))
+            self.assertLess(
+                PHP_ROUTER_SCRIPT.index("install/app.php"),
+                PHP_ROUTER_SCRIPT.index("if (file_exists($root . '/index.php')"),
+            )
+
+            srv = LivePreviewServer()
+            with patch("core.preview_server.find_php_binary", return_value=None):
+                srv.start_server(tmp, mode="php")
+                self.assertTrue(srv.php_missing)
+                self.assertEqual(srv.current_mode, "static")
+            srv.stop_server()
+
+    def test_embedded_php_url_picker_and_builtin_sqlite_engine(self):
+        from core.embedded_php import _pick_latest_static_php_url, find_php_binary, is_embedded_php_path
+        from core.sql_utils import is_sqlite_file, execute_sql_query, inspect_sqlite_database
+
+        sample_index = (
+            '<a href="/static-php-cli/common/php-8.2.28-cli-linux-x86_64.tar.gz">8.2</a>'
+            '<a href="/static-php-cli/common/php-8.3.14-cli-linux-x86_64.tar.gz">8.3.14</a>'
+            '<a href="/static-php-cli/common/php-8.3.21-1-cli-linux-x86_64.tar.gz">8.3.21</a>'
+            '<a href="/static-php-cli/common/php-8.4.5-cli-linux-x86_64.tar.gz">8.4</a>'
+        )
+        picked = _pick_latest_static_php_url(sample_index, "https://dl.static-php.dev/static-php-cli/common/")
+        self.assertEqual(picked, "https://dl.static-php.dev/static-php-cli/common/php-8.3.21-1-cli-linux-x86_64.tar.gz")
+
+        sample_json = json.dumps([
+            {"is_dir": False, "full_path": "/static-php-cli/common/php-8.3.19-cli-linux-x86_64.tar.gz", "name": "php-8.3.19-cli-linux-x86_64.tar.gz"},
+            {"is_dir": False, "full_path": "/static-php-cli/common/php-8.3.25-cli-linux-x86_64.tar.gz", "name": "php-8.3.25-cli-linux-x86_64.tar.gz"},
+            {"is_dir": False, "full_path": "/static-php-cli/common/php-8.4.8-cli-linux-x86_64.tar.gz", "name": "php-8.4.8-cli-linux-x86_64.tar.gz"},
+        ])
+        picked_json = _pick_latest_static_php_url(sample_json, "https://dl.static-php.dev/static-php-cli/common/")
+        self.assertEqual(picked_json, "https://dl.static-php.dev/static-php-cli/common/php-8.3.25-cli-linux-x86_64.tar.gz")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Verify embedded binary detection helper
+            fake_bin = os.path.join(tmp, "runtime_bin", "php")
+            os.makedirs(os.path.dirname(fake_bin), exist_ok=True)
+            with open(fake_bin, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho PHP\n")
+            os.chmod(fake_bin, 0o755)
+            with patch("core.embedded_php.get_embedded_php_candidates", return_value=[fake_bin]):
+                found = find_php_binary(prefer_embedded=True)
+                self.assertEqual(found, fake_bin)
+                self.assertTrue(is_embedded_php_path(found))
+
+            # Verify built-in SQLite3 engine + agent tool
+            self.assertTrue(is_sqlite_file("app.sqlite3"))
+            self.assertTrue(is_sqlite_file("forum.db"))
+            self.assertFalse(is_sqlite_file("index.php"))
+
+            reg = ToolRegistry(workspace_dir=tmp)
+            res_create = reg.run_sql_query(
+                db_path="data/forum.sqlite",
+                sql_query="CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users (name) VALUES ('Tux'), ('Ada');",
+            )
+            self.assertIn("✓ SQLite", res_create)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "forum.sqlite")))
+
+            res_sel = reg.run_sql_query(db_path="data/forum.sqlite", sql_query="SELECT id, name FROM users ORDER BY id;")
+            self.assertIn("Tux", res_sel)
+            self.assertIn("Ada", res_sel)
+
+            res_schema = reg.run_sql_query(db_path="data/forum.sqlite", sql_query="SCHEMA")
+            self.assertIn("users", res_schema)
+
+            info = inspect_sqlite_database(os.path.join(tmp, "data", "forum.sqlite"))
+            self.assertEqual(len(info["tables"]), 1)
+            self.assertEqual(info["tables"][0]["name"], "users")
+            self.assertEqual(info["tables"][0]["row_count"], 2)
+
+            exec_res = execute_sql_query(os.path.join(tmp, "data", "forum.sqlite"), "SELECT COUNT(*) AS cnt FROM users;")
+            self.assertEqual(exec_res["kind"], "select")
+            self.assertEqual(exec_res["columns"], ["cnt"])
+            self.assertEqual(exec_res["rows"][0][0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

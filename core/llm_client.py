@@ -470,6 +470,22 @@ AGENT_TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "run_sql_query",
+            "description": "Runs SQL queries or inspects schema on a project SQLite database (.db, .sqlite, .sqlite3) using the built-in zero-dependency SQLite3 engine. Omit sql_query (or pass 'SCHEMA') to inspect tables, columns, and sample rows.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "db_path": {"type": "string", "description": "Relative path to SQLite database file (e.g. 'data/app.db', 'database.sqlite')"},
+                    "sql_query": {"type": "string", "description": "SQL statement(s) to execute (CREATE TABLE, INSERT, SELECT, UPDATE, PRAGMA), or empty/'SCHEMA' to inspect tables"},
+                    "max_rows": {"type": "integer", "description": "Maximum rows to return for SELECT (default 50)"}
+                },
+                "required": ["db_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_system_compilers",
             "description": "Lists installed system compilers (gcc, python3, rustc, arduino-cli, pio, ffmpeg) and connected USB/Serial hardware ports.",
             "parameters": {"type": "object", "properties": {}}

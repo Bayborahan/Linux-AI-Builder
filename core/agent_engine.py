@@ -45,6 +45,7 @@ ALLOWED_AGENT_TOOLS = frozenset({
     "run_runtime_smoke_test",
     "create_archive",
     "extract_archive",
+    "run_sql_query",
     "git_operation",
     "execute_command",
     "install_package",
@@ -397,6 +398,9 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
         elif tool_name == "extract_archive":
             arc_name = os.path.basename(str(args.get("archive_path", "archive")))
             return i18n.t("agent_action_extract_archive").replace("{fname}", arc_name), str(args.get("archive_path", ""))
+        elif tool_name == "run_sql_query":
+            db_name = os.path.basename(str(args.get("db_path", "database.sqlite")))
+            return i18n.t("agent_action_sql").replace("{db}", db_name), str(args.get("db_path", ""))
         elif tool_name == "read_file":
             return i18n.t("agent_action_read").replace("{fname}", fname), fpath
         elif tool_name == "delete_file":
@@ -1216,7 +1220,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     "initialize_project", "create_file", "edit_file", "multi_edit_file", "delete_file", "rename_file", "copy_file",
                     "download_google_font", "search_and_download_image", "search_and_download_sound",
                     "download_file_from_url", "add_cdn_library", "resolve_missing_assets_and_icons",
-                    "audit_workspace_files", "execute_command", "install_package", "create_archive", "extract_archive"
+                    "audit_workspace_files", "execute_command", "install_package", "create_archive", "extract_archive", "run_sql_query"
                 ):
                     file_write_count += 1
                     if norm_target:

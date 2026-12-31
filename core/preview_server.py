@@ -5,6 +5,7 @@ import subprocess
 import shutil
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from core.embedded_php import find_php_binary
 from core.env_utils import clean_subprocess_env
 
 PHP_ROUTER_SCRIPT = """<?php
@@ -13,24 +14,53 @@ ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
 
 $root = $_SERVER['DOCUMENT_ROOT'] ?? __DIR__;
-$uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+$uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?: '/';
 $path = realpath($root . $uri);
 
-if ($uri !== '/' && $path && file_exists($path) && !is_dir($path)) {
+// Statik dosyaları (css, js, png, svg, font, vb.) doğrudan sun
+if ($uri !== '/' && $path && strpos($path, realpath($root)) === 0 && file_exists($path) && !is_dir($path)) {
     return false;
+}
+
+// phpBB / benzeri kurulum akışı: config.php boşsa ve install/app.php varsa yükleme ekranına yönlendir
+$has_empty_config = !file_exists($root . '/config.php') || filesize($root . '/config.php') === 0;
+if (($uri === '/' || $uri === '/index.php') && $has_empty_config) {
+    if (file_exists($root . '/install/app.php')) {
+        header('Location: /install/app.php');
+        exit;
+    }
+    if (file_exists($root . '/install/index.php')) {
+        header('Location: /install/index.php');
+        exit;
+    }
+}
+
+// phpBB / Symfony front-controller alt yolları (/install/app.php/..., /app.php/...)
+if (preg_match('#^(/install/app\\.php)(/.*)$#', $uri, $m) && file_exists($root . $m[1])) {
+    $_SERVER['SCRIPT_NAME'] = $m[1];
+    $_SERVER['SCRIPT_FILENAME'] = $root . $m[1];
+    $_SERVER['PATH_INFO'] = $m[2];
+    chdir(dirname($root . $m[1]));
+    require $root . $m[1];
+    exit;
+}
+
+if (preg_match('#^(/app\\.php)(/.*)$#', $uri, $m) && file_exists($root . $m[1])) {
+    $_SERVER['SCRIPT_NAME'] = $m[1];
+    $_SERVER['SCRIPT_FILENAME'] = $root . $m[1];
+    $_SERVER['PATH_INFO'] = $m[2];
+    chdir($root);
+    require $root . $m[1];
+    exit;
 }
 
 if (file_exists($root . '/index.php') || file_exists($root . '/index.html')) {
     return false;
 }
 
-if (file_exists($root . '/install/app.php')) {
-    header('Location: /install/app.php');
-    exit;
-}
-
 if (file_exists($root . '/public/index.php')) {
     $_SERVER['SCRIPT_FILENAME'] = $root . '/public/index.php';
+    chdir($root . '/public');
     require $root . '/public/index.php';
     exit;
 }
@@ -153,9 +183,38 @@ class LivePreviewServer:
         self.php_process = None
         self.port = self._find_free_port()
         self.project_dir = os.path.abspath(".")
+        self.php_docroot = ""
+        self.php_missing = False
+        self.last_php_error = ""
         self.dynamic_html = ""
         self.current_mode = "static"
         self.is_running = False
+
+    @staticmethod
+    def resolve_php_docroot(project_dir):
+        """PHP projesinin gerçek web kök dizinini bulur (örn. kök, public/, phpBB3/, www/)."""
+        base = os.path.abspath(project_dir)
+        if os.path.isfile(os.path.join(base, "index.php")) or os.path.isfile(os.path.join(base, "install", "app.php")):
+            return base
+        for sub in ("public", "www", "htdocs", "web", "phpBB3", "forum", "app"):
+            cand = os.path.join(base, sub)
+            if os.path.isdir(cand) and (
+                os.path.isfile(os.path.join(cand, "index.php"))
+                or os.path.isfile(os.path.join(cand, "install", "app.php"))
+            ):
+                return cand
+        # Tek bir alt klasör içinde index.php varsa onu kök al
+        try:
+            subdirs = [
+                os.path.join(base, d) for d in sorted(os.listdir(base))
+                if os.path.isdir(os.path.join(base, d)) and not d.startswith(".")
+            ]
+            for sd in subdirs:
+                if os.path.isfile(os.path.join(sd, "index.php")) or os.path.isfile(os.path.join(sd, "install", "app.php")):
+                    return sd
+        except OSError:
+            pass
+        return base
 
     def _find_free_port(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -179,17 +238,22 @@ class LivePreviewServer:
         self.stop_server()
         self.project_dir = target_dir
         self.current_mode = mode
+        self.php_missing = False
+        self.last_php_error = ""
 
         if mode == "php":
-            if shutil.which("php"):
-                router_path = os.path.join(self.project_dir, ".ide_php_router.php")
+            php_bin = find_php_binary(prefer_embedded=True)
+            if php_bin:
+                doc_root = self.resolve_php_docroot(self.project_dir)
+                self.php_docroot = doc_root
+                router_path = os.path.join(doc_root, ".ide_php_router.php")
                 try:
                     with open(router_path, "w", encoding="utf-8") as rf:
                         rf.write(PHP_ROUTER_SCRIPT)
 
                     self.port = self._find_free_port()
                     self.php_process = subprocess.Popen(
-                        ["php", "-S", f"127.0.0.1:{self.port}", "-t", self.project_dir, router_path],
+                        [php_bin, "-S", f"127.0.0.1:{self.port}", "-t", doc_root, router_path],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         env=clean_subprocess_env(),
@@ -210,11 +274,15 @@ class LivePreviewServer:
                     if ready and self.php_process.poll() is None:
                         self.is_running = True
                         return f"http://127.0.0.1:{self.port}"
+                    self.last_php_error = "PHP built-in server exited unexpectedly."
                     self.stop_server()
                 except Exception as e:
+                    self.last_php_error = str(e)
                     print("PHP başlatılamadı:", e)
                     self.stop_server()
             else:
+                self.php_missing = True
+                self.last_php_error = "php binary not found in PATH"
                 print("⚠️ Sistemde 'php' bulunamadı.")
             # PHP başlatılamazsa statik moda temiz geçiş
             self.current_mode = "static"
@@ -270,12 +338,15 @@ class LivePreviewServer:
                 pass
             self.php_process = None
 
-        router_path = os.path.join(self.project_dir, ".ide_php_router.php")
-        if os.path.exists(router_path):
-            try:
-                os.remove(router_path)
-            except Exception:
-                pass
+        for base_d in (self.php_docroot, self.project_dir):
+            if base_d:
+                router_path = os.path.join(base_d, ".ide_php_router.php")
+                if os.path.exists(router_path):
+                    try:
+                        os.remove(router_path)
+                    except Exception:
+                        pass
+        self.php_docroot = ""
 
         self.is_running = False
 

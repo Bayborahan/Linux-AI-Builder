@@ -2,8 +2,10 @@ import os
 import re
 import ast
 import json
+import time
 import subprocess
 import shutil
+from core.embedded_php import find_php_binary
 from core.env_utils import clean_subprocess_env
 
 class ProjectDiagnosticsEngine:
@@ -216,10 +218,11 @@ class ProjectDiagnosticsEngine:
                 })
 
         elif ext == "php":
-            if shutil.which("php"):
+            php_bin = find_php_binary(prefer_embedded=True)
+            if php_bin:
                 try:
                     res = subprocess.run(
-                        ["php", "-l", full_path],
+                        [php_bin, "-l", full_path],
                         capture_output=True, text=True, timeout=5,
                         env=clean_subprocess_env(),
                     )
@@ -447,26 +450,52 @@ class ProjectDiagnosticsEngine:
         return issues
 
     @staticmethod
-    def audit_entire_project(project_dir):
+    def audit_entire_project(project_dir, max_subprocess_files=40, max_seconds=2.0):
         if not project_dir or not os.path.exists(project_dir):
             return []
 
         all_issues = []
-        ignored_dirs = {".git", "venv", ".venv", "env", "node_modules", "__pycache__", ".snapshots", "dist", "build", "target"}
+        ignored_dirs = {
+            ".git", "venv", ".venv", "env", "node_modules", "__pycache__",
+            ".snapshots", "dist", "build", "target", "vendor", "cache",
+            "bower_components", "third_party", "logs", "var", "storage",
+            "tmp", "temp", "coverage",
+        }
         valid_exts = {
             ".py", ".pyw", ".php", ".json", ".c", ".cpp", ".cc", ".ino",
             ".h", ".hpp", ".js", ".mjs", ".ts", ".jsx", ".tsx",
             ".rs", ".go", ".java", ".cs", ".kt", ".swift", ".dart",
             ".sh", ".bash", ".rb", ".pl", ".pm",
         }
+        subprocess_exts = {
+            ".php", ".c", ".cpp", ".cc", ".h", ".hpp",
+            ".js", ".mjs", ".sh", ".bash", ".go", ".rb", ".pl", ".pm",
+        }
 
+        candidates = []
         for root, dirs, files in os.walk(project_dir):
             dirs[:] = [d for d in dirs if d not in ignored_dirs]
+            rel_root = os.path.relpath(root, project_dir)
+            depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
             for f in files:
                 _, ext = os.path.splitext(f)
-                if ext.lower() in valid_exts:
-                    full_p = os.path.join(root, f)
-                    file_issues = ProjectDiagnosticsEngine.audit_file(full_p)
-                    all_issues.extend(file_issues)
+                ext_l = ext.lower()
+                if ext_l in valid_exts:
+                    candidates.append((depth, os.path.join(root, f), ext_l))
+
+        # Önce kök ve sığ kullanıcı dosyalarını denetle (büyük framework/CMS klasörlerinde takılmayı önler)
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        started = time.monotonic()
+        subproc_count = 0
+        for _depth, full_p, ext_l in candidates:
+            if (time.monotonic() - started) >= max_seconds:
+                break
+            if ext_l in subprocess_exts:
+                if subproc_count >= max_subprocess_files:
+                    continue
+                subproc_count += 1
+            file_issues = ProjectDiagnosticsEngine.audit_file(full_p)
+            all_issues.extend(file_issues)
 
         return all_issues

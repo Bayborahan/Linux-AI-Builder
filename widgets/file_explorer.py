@@ -24,6 +24,7 @@ from core.archive_utils import (
 )
 from core.i18n import i18n
 from core.settings_manager import settings
+from core.sql_utils import execute_sql_query, inspect_sqlite_database, is_sqlite_file
 
 class FileExplorerWidget(QWidget):
     file_opened = pyqtSignal(str)
@@ -198,6 +199,9 @@ class FileExplorerWidget(QWidget):
                 else:
                     self._show_binary_inspector(path)
                 return
+            if is_sqlite_file(path):
+                self._show_sqlite_inspector(path)
+                return
             self.file_opened.emit(path)
 
     def dragEnterEvent(self, event):
@@ -256,6 +260,7 @@ class FileExplorerWidget(QWidget):
         act_archive_open = None
         act_archive_extract = None
         act_bin_inspect = None
+        act_sql_inspect = None
         if index.isValid():
             if os.path.isfile(target_path) and is_archive_file(target_path):
                 act_archive_open = menu.addAction(get_svg_icon("archive_open", color="#38bdf8"), i18n.t("ctx_archive_open_proj"))
@@ -267,6 +272,9 @@ class FileExplorerWidget(QWidget):
                     act_archive_open = menu.addAction(get_svg_icon("archive_open", color="#38bdf8"), i18n.t("ctx_archive_open_proj"))
                     act_archive_extract = menu.addAction(get_svg_icon("folder_open", color="#4ade80"), i18n.t("ctx_archive_extract_here"))
                 act_bin_inspect = menu.addAction(get_svg_icon("search", color="#c084fc"), i18n.t("ctx_inspect_binary"))
+                menu.addSeparator()
+            elif os.path.isfile(target_path) and is_sqlite_file(target_path):
+                act_sql_inspect = menu.addAction(get_svg_icon("search", color="#38bdf8"), i18n.t("ctx_inspect_sqlite"))
                 menu.addSeparator()
             act_rename = menu.addAction(get_svg_icon("edit", color="#e2e8f0"), i18n.t("ctx_rename"))
             act_copy_path = menu.addAction(get_svg_icon("copy", color="#e2e8f0"), i18n.t("ctx_copy_path"))
@@ -291,6 +299,8 @@ class FileExplorerWidget(QWidget):
             self.extract_archive_here(target_path)
         elif act_bin_inspect and chosen == act_bin_inspect:
             self._show_binary_inspector(target_path)
+        elif act_sql_inspect and chosen == act_sql_inspect:
+            self._show_sqlite_inspector(target_path)
         elif chosen == act_rename and index.isValid():
             self._rename_path(target_path)
         elif chosen == act_copy_path and index.isValid():
@@ -464,6 +474,79 @@ class FileExplorerWidget(QWidget):
         txt.setPlainText(body)
         txt.setStyleSheet("font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
         vlay.addWidget(txt, 1)
+
+        btn_close = QPushButton(i18n.t("dialog_bin_close"))
+        btn_close.clicked.connect(dlg.accept)
+        vlay.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+
+    def _show_sqlite_inspector(self, db_path):
+        try:
+            info = inspect_sqlite_database(db_path, sample_rows=10)
+        except Exception as e:
+            QMessageBox.warning(self, i18n.t("dialog_sql_title"), str(e))
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{i18n.t('dialog_sql_title')} — {info['name']}")
+        dlg.resize(740, 520)
+        vlay = QVBoxLayout(dlg)
+        vlay.setContentsMargins(14, 12, 14, 12)
+        vlay.setSpacing(8)
+
+        lbl_info = QLabel(
+            i18n.t("dialog_sql_info")
+            .replace("{ver}", info["sqlite_version"])
+            .replace("{tables}", str(len(info["tables"])))
+            .replace("{size}", f"{info['size_bytes']:,}")
+        )
+        lbl_info.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 12px;")
+        vlay.addWidget(lbl_info)
+
+        txt_out = QPlainTextEdit()
+        txt_out.setReadOnly(True)
+        txt_out.setStyleSheet("font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+
+        def _render_schema():
+            fresh = inspect_sqlite_database(db_path, sample_rows=10)
+            if not fresh["tables"]:
+                txt_out.setPlainText(i18n.t("dialog_sql_empty"))
+                return
+            blocks = []
+            for tbl in fresh["tables"]:
+                cols = ", ".join(f"{c['name']} {c['type']}{' PK' if c['pk'] else ''}".strip() for c in tbl["columns"])
+                blocks.append(f"=== {tbl['name']} ({tbl['row_count']} rows) ===\nColumns: {cols}\n{tbl['sample_table']}")
+            txt_out.setPlainText("\n\n".join(blocks))
+
+        _render_schema()
+        vlay.addWidget(txt_out, 1)
+
+        q_row = QHBoxLayout()
+        q_row.setSpacing(6)
+        txt_sql = QLineEdit()
+        txt_sql.setPlaceholderText(i18n.t("dialog_sql_placeholder"))
+        txt_sql.setStyleSheet("font-family: 'DejaVu Sans Mono', monospace; font-size: 11.5px; padding: 5px 8px;")
+        q_row.addWidget(txt_sql, 1)
+
+        btn_run = QPushButton(f"▶ {i18n.t('dialog_sql_run')}")
+        btn_run.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_run.setStyleSheet("background: #2563eb; color: #ffffff; border: none; border-radius: 5px; padding: 5px 12px; font-weight: bold;")
+
+        def _exec_q():
+            sql = txt_sql.text().strip()
+            if not sql:
+                _render_schema()
+                return
+            try:
+                res = execute_sql_query(db_path, sql, max_rows=100)
+                txt_out.setPlainText(res["formatted"])
+            except Exception as err:
+                txt_out.setPlainText(f"SQL Error: {err}")
+
+        btn_run.clicked.connect(_exec_q)
+        txt_sql.returnPressed.connect(_exec_q)
+        q_row.addWidget(btn_run)
+        vlay.addLayout(q_row)
 
         btn_close = QPushButton(i18n.t("dialog_bin_close"))
         btn_close.clicked.connect(dlg.accept)

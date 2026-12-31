@@ -23,10 +23,12 @@ from core.archive_utils import (
 )
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
+from core.embedded_php import find_php_binary, is_embedded_php_path
 from core.env_utils import clean_subprocess_env
 from core.error_parser import UniversalErrorParser
 from core.i18n import i18n
 from core.settings_manager import settings
+from core.sql_utils import execute_sql_query, inspect_sqlite_database
 
 _WALK_IGNORED_DIRS = frozenset({
     "venv", ".venv", "env", ".git", "__pycache__", "node_modules", "target", "build", "dist", ".snapshots"
@@ -1318,9 +1320,10 @@ class ToolRegistry:
         tools_to_check = ["python3", "gcc", "g++", "node", "npm", "php", "rustc", "cargo", "go", "make", "arduino-cli", "pio", "git", "ffmpeg"]
         found = []
         for t in tools_to_check:
-            p = shutil.which(t)
+            p = find_php_binary() if t == "php" else shutil.which(t)
             if p:
-                found.append(f"✓ {t}: {p}")
+                tag = " (embedded)" if (t == "php" and is_embedded_php_path(p)) else ""
+                found.append(f"✓ {t}{tag}: {p}")
             else:
                 found.append(f"✗ {t}: kurulu değil")
 
@@ -1560,7 +1563,13 @@ class ToolRegistry:
                 lines.append(f"- package.json mevcut | node_modules: {'VAR' if has_nm else 'YOK'}")
 
         # Kurulu araçlar & ekran arka ucu
-        tools_avail = [t for t in ("node", "npm", "gcc", "g++", "rustc", "cargo", "go", "php", "java", "javac", "xvfb-run", "Xvfb", "Xephyr", "ffmpeg") if shutil.which(t)]
+        tools_avail = []
+        for t in ("node", "npm", "gcc", "g++", "rustc", "cargo", "go", "php", "java", "javac", "xvfb-run", "Xvfb", "Xephyr", "ffmpeg"):
+            p = find_php_binary() if t == "php" else shutil.which(t)
+            if p:
+                tools_avail.append(f"{t}(embedded)" if (t == "php" and is_embedded_php_path(p)) else t)
+        import sqlite3 as _sq
+        lines.append(f"- Gömülü SQLite3: v{_sq.sqlite_version}")
         lines.append(f"- Kurulu sistem araçları: {', '.join(tools_avail) or 'yok'}")
         disp = os.environ.get("DISPLAY") or ""
         wdisp = os.environ.get("WAYLAND_DISPLAY") or ""
@@ -1809,3 +1818,33 @@ class ToolRegistry:
                 except Exception:
                     pass
             return f"Error: {str(e)}" if is_en else f"Hata: {str(e)}"
+
+    def run_sql_query(self, db_path="database.sqlite", sql_query="", max_rows=50):
+        """Yerleşik SQLite3 motoru ile veritabanı oluşturur, SQL sorguları çalıştırır veya mevcut şemayı inceler."""
+        is_en = (i18n.current_lang == "en")
+        full_db = self._resolve_path(db_path or "database.sqlite")
+        rel_db = os.path.relpath(full_db, self.workspace_dir)
+        q = str(sql_query or "").strip()
+
+        try:
+            if not q or q.upper() in ("SCHEMA", ".TABLES", "SHOW TABLES"):
+                if not os.path.isfile(full_db):
+                    return (
+                        f"Error: SQLite database '{rel_db}' does not exist yet. Provide a CREATE TABLE query to create it."
+                        if is_en else
+                        f"Hata: '{rel_db}' SQLite veritabanı henüz mevcut değil. Oluşturmak için CREATE TABLE sorgusu gönder."
+                    )
+                info = inspect_sqlite_database(full_db, sample_rows=3)
+                if not info["tables"]:
+                    return f"🗄️ {rel_db} (SQLite {info['sqlite_version']}): 0 tables." if is_en else f"🗄️ {rel_db} (SQLite {info['sqlite_version']}): 0 tablo."
+                parts = [f"🗄️ [{rel_db} — SQLite v{info['sqlite_version']}, {len(info['tables'])} tables]:"]
+                for tbl in info["tables"]:
+                    cols = ", ".join(f"{c['name']} {c['type']}{' PK' if c['pk'] else ''}".strip() for c in tbl["columns"])
+                    parts.append(f"\n• {tbl['name']} ({tbl['row_count']} rows): {cols}\n{tbl['sample_table']}")
+                return "\n".join(parts)
+
+            res = execute_sql_query(full_db, q, max_rows=max(1, min(int(max_rows or 50), 200)))
+            hdr = f"✓ SQLite ({rel_db}):" if is_en else f"✓ SQLite ({rel_db}):"
+            return f"{hdr}\n{res['formatted']}"
+        except Exception as e:
+            return f"Error (SQLite): {str(e)}" if is_en else f"Hata (SQLite): {str(e)}"

@@ -66,16 +66,33 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
 
+      - name: Bundle Zero-Dependency Static PHP 8.3 (with SQLite3, mbstring, gd, curl, xml, zip)
+        run: |
+          python -c "
+          from core.embedded_php import download_embedded_php
+          try:
+              p, v = download_embedded_php('runtime_bin')
+              print('Embedded static PHP ready:', p, v)
+          except Exception as e:
+              print('WARNING: Embedded static PHP download skipped:', e)
+          "
+
       - name: Build Standalone Binary with PyInstaller
         run: |
+          EXTRA_BIN_ARGS=()
+          if [ -x "runtime_bin/php" ]; then
+            EXTRA_BIN_ARGS+=(--add-binary "runtime_bin/php:runtime_bin")
+          fi
           pyinstaller --noconfirm --onedir --windowed \
             --name "Linux-AI-Builder" \
             --hidden-import "PyQt6.Qsci" \
             --hidden-import "PyQt6.QtSvg" \
+            --hidden-import "py7zr" \
             --add-data "lang:lang" \
             --add-data "assets:assets" \
             --add-data "system_prompt.txt:." \
             --add-data "VERSION:." \
+            "${EXTRA_BIN_ARGS[@]}" \
             main.py
 
       - name: Strip Conflicting Host System Libraries (Mesa/GLX/GLib Compatibility)

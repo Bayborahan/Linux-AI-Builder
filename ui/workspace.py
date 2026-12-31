@@ -4,7 +4,7 @@ import shlex
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel, QPushButton, QStackedWidget, QLineEdit
 )
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal, QTimer, QThread
 from PyQt6.QtGui import QColor
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
@@ -19,6 +19,7 @@ from widgets.native_preview_widget import NativePreviewWidget
 from core.bundler import PreviewBundler
 from core.native_preview import detect_native_gui_project
 from core.preview_server import preview_server
+from core.embedded_php import download_embedded_php
 from core.settings_manager import settings
 from core.i18n import i18n
 from core.diagnostics import ProjectDiagnosticsEngine
@@ -83,6 +84,33 @@ class ConsoleWebEnginePage(QWebEnginePage):
             lvl_str = "warn"
         self.console_message_signal.emit(lvl_str, message, lineNumber)
 
+class _EmbeddedPhpDownloadWorker(QThread):
+    finished_signal = pyqtSignal(bool, str)
+
+    def run(self):
+        try:
+            php_path, ver_line = download_embedded_php()
+            self.finished_signal.emit(True, f"{php_path} ({ver_line})" if ver_line else php_path)
+        except Exception as e:
+            self.finished_signal.emit(False, str(e))
+
+
+class _ProjectDiagnosticsWorker(QThread):
+    finished_signal = pyqtSignal(int, str, list)
+
+    def __init__(self, gen_id, project_dir, parent=None):
+        super().__init__(parent)
+        self.gen_id = gen_id
+        self.project_dir = project_dir
+
+    def run(self):
+        try:
+            issues = ProjectDiagnosticsEngine.audit_entire_project(self.project_dir)
+        except Exception:
+            issues = []
+        self.finished_signal.emit(self.gen_id, self.project_dir, issues)
+
+
 class WorkspaceArea(QWidget):
     error_count_changed = pyqtSignal(int)
     inspect_element_selected = pyqtSignal(str)
@@ -102,6 +130,9 @@ class WorkspaceArea(QWidget):
         self.current_loaded_url = ""
         self._last_preview_proj_dir = ""
         self.preview_mode = "web"
+        self._php_dl_worker = None
+        self._diag_workers = []
+        self._diag_gen = 0
 
         self._reload_timer = QTimer(self)
         self._reload_timer.setSingleShot(True)
@@ -619,6 +650,9 @@ class WorkspaceArea(QWidget):
                     self.current_preview_errors = self.current_preview_errors[-40:]
 
     def _on_console_message(self, level, message, line):
+        if message == "__INSTALL_EMBEDDED_PHP__":
+            self._start_embedded_php_download()
+            return
         if message.startswith("__INSPECTED_ELEMENT__:"):
             snippet = message.replace("__INSPECTED_ELEMENT__:", "")
             if self.is_inspecting:
@@ -698,12 +732,56 @@ class WorkspaceArea(QWidget):
             self.error_count_changed.emit(self.total_errors)
         return issues
 
+    def start_async_project_diagnostics(self, project_dir=None, clear_existing=False):
+        """Proje sentaks denetimini UI iş parçacığını dondurmadan arka planda çalıştırır."""
+        proj_dir = project_dir or self.file_explorer.current_project_dir
+        if not proj_dir or not os.path.isdir(proj_dir):
+            return
+        if clear_existing:
+            self.console_view.clear_logs(emit_signal=False)
+            self.current_preview_errors = []
+            self._static_syntax_issues = []
+            self.total_errors = 0
+            self.error_count_changed.emit(0)
+
+        self._diag_gen += 1
+        gen_id = self._diag_gen
+        worker = _ProjectDiagnosticsWorker(gen_id, proj_dir, self)
+        worker.finished_signal.connect(self._on_async_diagnostics_finished)
+        def _release_worker(w=worker):
+            try:
+                if w in self._diag_workers:
+                    self._diag_workers.remove(w)
+            except Exception:
+                pass
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        worker.finished.connect(_release_worker)
+        self._diag_workers.append(worker)
+        worker.start()
+
+    def _on_async_diagnostics_finished(self, gen_id, proj_dir, issues):
+        if gen_id != self._diag_gen:
+            return
+        if os.path.abspath(proj_dir) != os.path.abspath(self.file_explorer.current_project_dir or ""):
+            return
+        self._static_syntax_issues = list(issues)
+        added_cnt = 0
+        for iss in issues:
+            msg = f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}"
+            if self.console_view.add_log(iss["level"], msg, iss["line"], file_path=iss["file"]):
+                added_cnt += 1
+            entry = f"{iss['file']} (Line {iss['line']}): {iss['message']}"
+            if entry not in self.current_preview_errors:
+                self.current_preview_errors.append(entry)
+        if added_cnt:
+            self.total_errors += added_cnt
+            self.error_count_changed.emit(self.total_errors)
+
     def _on_editor_file_saved(self, file_path):
-        proj_dir = self.file_explorer.current_project_dir
-        if proj_dir and os.path.isdir(proj_dir):
-            issues = ProjectDiagnosticsEngine.audit_entire_project(proj_dir)
-        else:
-            issues = ProjectDiagnosticsEngine.audit_file(file_path)
+        issues = ProjectDiagnosticsEngine.audit_file(file_path)
         self._static_syntax_issues = list(issues)
         added_cnt = 0
         for iss in issues:
@@ -746,9 +824,6 @@ class WorkspaceArea(QWidget):
         self.console_view.clear_logs(emit_signal=False)
         self.current_preview_errors = []
         self.total_errors = 0
-        # Önizleme her açıldığında/yenilendiğinde proje genelinde taze statik sentaks denetimi yap
-        if proj_dir and os.path.isdir(proj_dir):
-            self._static_syntax_issues = ProjectDiagnosticsEngine.audit_entire_project(proj_dir)
         for iss in list(self._static_syntax_issues):
             if self.console_view.add_log(
                 iss["level"], f"[SYNTAX_ERROR] {iss['file']}: {iss['message']}", iss["line"], file_path=iss["file"]
@@ -756,6 +831,9 @@ class WorkspaceArea(QWidget):
                 self.total_errors += 1
             self.current_preview_errors.append(f"{iss['file']} (Line {iss['line']}): {iss['message']}")
         self.error_count_changed.emit(self.total_errors)
+        # Büyük projelerde UI'ı dondurmadan arka planda taze sentaks denetimi başlat
+        if proj_dir and os.path.isdir(proj_dir):
+            self.start_async_project_diagnostics(proj_dir, clear_existing=False)
 
         if proj_dir and os.path.exists(proj_dir):
             proj_type = PreviewBundler.detect_project_type(proj_dir)
@@ -825,6 +903,53 @@ class WorkspaceArea(QWidget):
 
             if proj_type == "php":
                 server_url = preview_server.start_server(proj_dir, mode="php")
+                if preview_server.current_mode != "php":
+                    is_en = (i18n.current_lang == "en")
+                    title = "Embedded PHP 8.3 Runtime Required" if is_en else "Gömülü PHP 8.3 Çalışma Zamanı Gerekli"
+                    desc = (
+                        "This is a PHP project, and no PHP runtime was found yet. Click the button below to automatically download the zero-dependency embedded PHP 8.3 binary (with built-in SQLite3, PDO_SQLite, mbstring, xml, curl, gd, zip) — no system packages or sudo required!"
+                        if is_en else
+                        "Bu bir PHP projesi ve henüz aktif bir PHP çalışma zamanı bulunamadı. Aşağıdaki düğmeye tıklayarak sıfır bağımlılıklı gömülü PHP 8.3 sürümünü (SQLite3, PDO_SQLite, mbstring, xml, curl, gd, zip dahil) tek tıkla indirebilir ve projeyi hemen çalıştırabilirsiniz — sistem paketi veya sudo gerekmez!"
+                    )
+                    btn_label = (
+                        "⬇️ Download & Start Embedded PHP 8.3 (SQLite Included)"
+                        if is_en else
+                        "⬇️ Gömülü PHP 8.3 (SQLite Dahil) İndir & Başlat"
+                    )
+                    hint = (
+                        "Or install system PHP manually and click Reload (↻):"
+                        if is_en else
+                        "İsterseniz alternatif olarak sistem paketinden de kurup Yenile (↻) düğmesine basabilirsiniz:"
+                    )
+                    if hasattr(self, "txt_preview_url"):
+                        self.txt_preview_url.setText("php://embedded-setup")
+                    self._on_structured_console_error(
+                        "warn",
+                        "[RUNTIME_ERROR] Embedded/system PHP binary is not installed yet. Click 'Download & Start Embedded PHP 8.3' in Preview."
+                        if is_en else
+                        "[RUNTIME_ERROR] Gömülü veya sistem PHP çalışma zamanı henüz yok. Önizleme ekranındaki 'Gömülü PHP 8.3 İndir & Başlat' düğmesini kullanabilirsiniz.",
+                        "",
+                        0,
+                    )
+                    self.web_engine.setHtml(
+                        f"<html><body style='background:#0c0c0e;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>"
+                        f"<div style='max-width:580px;padding:26px;border:1px solid #3f3f46;border-top:3px solid #10b981;border-radius:12px;background:#141418;'>"
+                        f"<h3 style='margin:0 0 10px 0;color:#34d399;'>🐘 {title}</h3>"
+                        f"<p style='margin:0 0 16px 0;color:#cbd5e1;font-size:13px;line-height:1.55;'>{desc}</p>"
+                        f"<button onclick=\"this.disabled=true;this.style.opacity='0.6';console.log('__INSTALL_EMBEDDED_PHP__')\" "
+                        f"style='width:100%;padding:12px 18px;margin-bottom:18px;border:none;border-radius:8px;background:#10b981;color:#ffffff;font-weight:700;font-size:13.5px;cursor:pointer;'>"
+                        f"{btn_label}</button>"
+                        f"<p style='margin:0 0 8px 0;color:#94a3b8;font-size:12px;'>{hint}</p>"
+                        f"<pre style='background:#09090b;border:1px solid #27272a;border-radius:8px;padding:12px;color:#4ade80;font-size:11.5px;overflow-x:auto;margin:0;'>"
+                        f"# Debian / Ubuntu / Linux Mint:\n"
+                        f"sudo apt update && sudo apt install -y php-cli php-sqlite3 php-mbstring php-xml php-curl php-gd php-zip\n\n"
+                        f"# Fedora / RHEL:\n"
+                        f"sudo dnf install -y php-cli php-mbstring php-xml php-gd php-pdo\n\n"
+                        f"# Arch / Manjaro:\n"
+                        f"sudo pacman -S php php-sqlite php-gd</pre>"
+                        f"</div></body></html>"
+                    )
+                    return
                 target_url = f"{server_url}/"
             elif proj_type == "vanilla":
                 entry_rel = PreviewBundler.find_vanilla_entry_html(proj_dir)
@@ -876,7 +1001,7 @@ class WorkspaceArea(QWidget):
         self.plan_view.set_project_dir(project_path)
         self.timeline_view.set_project_dir(project_path)
         self.editor_tabs.update_git_branch(project_path)
-        self.run_project_diagnostics(project_path, clear_existing=True)
+        self.start_async_project_diagnostics(project_path, clear_existing=True)
         if self.preview_panel.isVisible() or self.is_split_view:
             self.reload_preview()
 
@@ -955,6 +1080,61 @@ class WorkspaceArea(QWidget):
         else:
             self.preview_panel.hide()
             self.center_widget.show()
+
+    def _start_embedded_php_download(self):
+        if self._php_dl_worker is not None and self._php_dl_worker.isRunning():
+            return
+        is_en = (i18n.current_lang == "en")
+        title = "Downloading Embedded PHP 8.3..." if is_en else "Gömülü PHP 8.3 İndiriliyor..."
+        desc = (
+            "Fetching static zero-dependency PHP 8.3 (with SQLite3, PDO_SQLite, mbstring, xml, curl, gd, zip). Preview will start automatically once ready."
+            if is_en else
+            "Sıfır bağımlılıklı statik PHP 8.3 indiriliyor (SQLite3, PDO_SQLite, mbstring, xml, curl, gd, zip dahil). Hazır olduğunda önizleme otomatik başlatılacak."
+        )
+        self.web_engine.setHtml(
+            f"<html><body style='background:#0c0c0e;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>"
+            f"<div style='max-width:480px;text-align:center;padding:26px;border:1px solid #27272a;border-top:3px solid #38bdf8;border-radius:12px;background:#141418;'>"
+            f"<h3 style='margin:0 0 10px 0;color:#38bdf8;'>⏳ {title}</h3>"
+            f"<p style='margin:0;color:#94a3b8;font-size:13px;line-height:1.55;'>{desc}</p>"
+            f"</div></body></html>"
+        )
+        self._php_dl_worker = _EmbeddedPhpDownloadWorker(self)
+        self._php_dl_worker.finished_signal.connect(self._on_embedded_php_download_finished)
+        self._php_dl_worker.start()
+
+    def _on_embedded_php_download_finished(self, ok, info):
+        if ok:
+            self._preview_dirty = True
+            self.current_loaded_url = ""
+            self._do_reload_preview(force_root_navigate=True)
+            return
+        is_en = (i18n.current_lang == "en")
+        title = "Embedded PHP Download Failed" if is_en else "Gömülü PHP İndirme Hatası"
+        retry_lbl = "🔄 Retry Download" if is_en else "🔄 Tekrar Dene"
+        safe_err = html.escape(str(info or ""))
+        self.web_engine.setHtml(
+            f"<html><body style='background:#0c0c0e;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>"
+            f"<div style='max-width:520px;padding:24px;border:1px solid #7f1d1d;border-top:3px solid #ef4444;border-radius:12px;background:#141418;'>"
+            f"<h3 style='margin:0 0 10px 0;color:#f87171;'>⚠️ {title}</h3>"
+            f"<pre style='background:#09090b;border:1px solid #27272a;border-radius:8px;padding:10px;color:#fca5a5;font-size:12px;white-space:pre-wrap;margin:0 0 14px 0;'>{safe_err}</pre>"
+            f"<button onclick=\"console.log('__INSTALL_EMBEDDED_PHP__')\" "
+            f"style='padding:9px 16px;border:none;border-radius:6px;background:#2563eb;color:#ffffff;font-weight:700;font-size:12.5px;cursor:pointer;'>{retry_lbl}</button>"
+            f"</div></body></html>"
+        )
+
+    def cleanup_workers(self):
+        self._diag_gen += 1
+        workers = [self._php_dl_worker] + list(self._diag_workers)
+        for worker in workers:
+            try:
+                if worker is not None and worker.isRunning():
+                    worker.quit()
+                    if not worker.wait(1500):
+                        worker.terminate()
+                        worker.wait(500)
+            except RuntimeError:
+                pass
+        self._diag_workers.clear()
 
     def toggle_terminal(self):
         self.is_terminal_open = not self.is_terminal_open
