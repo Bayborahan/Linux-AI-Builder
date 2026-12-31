@@ -93,6 +93,7 @@ class LiveFloatingThoughtBar(QWidget):
 class AgentExecutionTraceCard(QFrame):
     file_open_requested = pyqtSignal(str)
     delete_requested = pyqtSignal(object)
+    size_changed = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -106,7 +107,7 @@ class AgentExecutionTraceCard(QFrame):
         self.setObjectName("agentTraceCard")
 
         self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         self.setStyleSheet("""
             QFrame#agentTraceCard {
@@ -135,12 +136,12 @@ class AgentExecutionTraceCard(QFrame):
         self.lbl_title = QLabel(i18n.t("trace_title"))
         self.lbl_title.setMinimumWidth(0)
         self.lbl_title.setWordWrap(True)
-        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_title.setStyleSheet("color: #f1f5f9; font-size: 11.5px; font-weight: bold; border:none; background:transparent;")
         top_h.addWidget(self.lbl_title, 1)
 
         self.lbl_status_badge = QLabel(i18n.t("trace_running"))
-        self.lbl_status_badge.setMinimumWidth(0)
+        self.lbl_status_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.lbl_status_badge.setStyleSheet("color: #38bdf8; background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.4); padding: 2px 6px; border-radius: 8px; font-size: 9.5px; font-weight: bold;")
         top_h.addWidget(self.lbl_status_badge)
 
@@ -162,10 +163,10 @@ class AgentExecutionTraceCard(QFrame):
 
         self.steps_container = QWidget()
         self.steps_container.setMinimumWidth(0)
-        self.steps_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.steps_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.steps_layout = QVBoxLayout(self.steps_container)
         self.steps_layout.setContentsMargins(0, 2, 0, 2)
-        self.steps_layout.setSpacing(6)
+        self.steps_layout.setSpacing(5)
         self.main_layout.addWidget(self.steps_container)
 
         self.thought_box = QFrame()
@@ -247,11 +248,13 @@ class AgentExecutionTraceCard(QFrame):
         self.btn_toggle.setText("▲" if self.is_expanded else "▼")
         self.steps_container.updateGeometry()
         self.updateGeometry()
+        self.size_changed.emit()
 
     def toggle_thought_box(self):
         self.thought_expanded = not self.thought_expanded
         self.thought_box.setVisible(self.thought_expanded)
         self.updateGeometry()
+        self.size_changed.emit()
 
     def append_thought(self, chunk):
         cursor = self.txt_thought.textCursor()
@@ -260,7 +263,11 @@ class AgentExecutionTraceCard(QFrame):
         self.txt_thought.setTextCursor(cursor)
         self.txt_thought.ensureCursorVisible()
         doc_h = int(self.txt_thought.document().size().height()) + 8
-        self.txt_thought.setFixedHeight(max(50, min(doc_h, 150)))
+        new_h = max(50, min(doc_h, 150))
+        if self.txt_thought.height() != new_h:
+            self.txt_thought.setFixedHeight(new_h)
+            if self.thought_expanded:
+                self.size_changed.emit()
 
     def update_stage(self, step_id, step_type, title, detail, status, target_file=""):
         if step_id not in self.steps_map:
@@ -272,7 +279,7 @@ class AgentExecutionTraceCard(QFrame):
 
             row = QFrame()
             row.setMinimumWidth(0)
-            row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             row.setStyleSheet(f"QFrame {{ background: {row_bg}; border: 1px solid {row_b}; border-radius: 6px; }}")
             r_layout = QHBoxLayout(row)
             r_layout.setContentsMargins(6, 5, 6, 5)
@@ -290,13 +297,13 @@ class AgentExecutionTraceCard(QFrame):
             lbl_step_title = QLabel(title)
             lbl_step_title.setMinimumWidth(0)
             lbl_step_title.setWordWrap(True)
-            lbl_step_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            lbl_step_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             lbl_step_title.setStyleSheet(f"color: {title_c}; font-size: 10.5px; font-weight: 600; border:none; background:transparent; padding-bottom: 1px;")
 
             lbl_step_detail = QLabel(detail)
             lbl_step_detail.setMinimumWidth(0)
             lbl_step_detail.setWordWrap(True)
-            lbl_step_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            lbl_step_detail.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             lbl_step_detail.setStyleSheet(f"color: {detail_c}; font-size: 9.5px; font-family: monospace; border:none; background:transparent;")
 
             info_layout.addWidget(lbl_step_title)
@@ -306,6 +313,7 @@ class AgentExecutionTraceCard(QFrame):
             btn_action = None
             if step_type == "thought":
                 btn_action = QPushButton(f"🧠 {i18n.t('trace_toggle_thought')}")
+                btn_action.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_action.setStyleSheet("background: rgba(168, 85, 247, 0.15); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.4); border-radius: 4px; padding: 2px 6px; font-size: 9px; font-weight: bold;")
                 btn_action.clicked.connect(self.toggle_thought_box)
@@ -313,6 +321,7 @@ class AgentExecutionTraceCard(QFrame):
 
             elif target_file:
                 btn_action = QPushButton(f"📄 {i18n.t('chat_btn_open')}")
+                btn_action.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 btn_action.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn_action.setStyleSheet("background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 4px; padding: 2px 6px; font-size: 9px; font-weight: bold;")
                 btn_action.clicked.connect(lambda _, f=target_file: self.file_open_requested.emit(f))
@@ -377,6 +386,7 @@ class AgentExecutionTraceCard(QFrame):
         step["widget"].updateGeometry()
         self.steps_container.updateGeometry()
         self.updateGeometry()
+        self.size_changed.emit()
 
     def get_completed_tool_summary(self):
         """Bu turda başarıyla tamamlanan araç adımlarının kısa özetini döner."""
@@ -398,7 +408,7 @@ class MessageBubble(QWidget):
         self.timestamp = timestamp or datetime.now().strftime("%H:%M")
         self.font_size = font_size or settings.get("font_size_chat", 13)
         self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         main_layout = QHBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -406,7 +416,7 @@ class MessageBubble(QWidget):
 
         self.bubble_box = QFrame()
         self.bubble_box.setMinimumWidth(0)
-        self.bubble_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.bubble_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         box_layout = QVBoxLayout(self.bubble_box)
         box_layout.setContentsMargins(10, 8, 10, 10)
@@ -438,7 +448,7 @@ class MessageBubble(QWidget):
         self.content_lbl.setMinimumWidth(0)
         self.content_lbl.setWordWrap(True)
         self.content_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.content_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.content_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         main_layout.addWidget(self.bubble_box)
         self.lbl_time = lbl_time
@@ -500,7 +510,7 @@ class ErrorAlertCard(QFrame):
         self.errors = errors_list
         self.setObjectName("errorAlertCard")
         self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setStyleSheet("QFrame#errorAlertCard { background: rgba(69, 10, 10, 0.45); border: 1px solid #dc2626; border-left: 3px solid #ef4444; border-radius: 6px; margin: 0px; }")
 
         layout = QVBoxLayout(self)
@@ -520,7 +530,7 @@ class ErrorAlertCard(QFrame):
         self.lbl_title = QLabel(title_msg)
         self.lbl_title.setMinimumWidth(0)
         self.lbl_title.setWordWrap(True)
-        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_title.setStyleSheet("color: #fca5a5; font-size: 10.5px; font-weight: bold; border:none; background:transparent;")
         top_h.addWidget(self.lbl_title, 1)
 
@@ -545,7 +555,7 @@ class ErrorAlertCard(QFrame):
         self.lbl_desc = QLabel(text_body)
         self.lbl_desc.setMinimumWidth(0)
         self.lbl_desc.setWordWrap(True)
-        self.lbl_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.lbl_desc)
         self.update_ui_theme(settings.get_effective_theme())
 

@@ -17,6 +17,8 @@ ALLOWED_AGENT_TOOLS = frozenset({
     "create_file",
     "read_file",
     "edit_file",
+    "multi_edit_file",
+    "get_code_outline",
     "delete_file",
     "rename_file",
     "copy_file",
@@ -33,11 +35,14 @@ ALLOWED_AGENT_TOOLS = frozenset({
     "add_cdn_library",
     "inspect_preview_dom",
     "simulate_ui_interaction",
+    "capture_preview_screenshot",
     "check_errors",
     "verify_project_completeness",
     "resolve_missing_assets_and_icons",
     "audit_workspace_files",
     "get_system_compilers",
+    "inspect_project_environment",
+    "run_runtime_smoke_test",
     "git_operation",
     "execute_command",
     "install_package",
@@ -63,6 +68,7 @@ class AutonomousAgentWorker(QThread):
     file_modified_signal = pyqtSignal(str)
     command_confirm_requested = pyqtSignal(str, str, str)
     preview_js_requested = pyqtSignal(str, str)
+    preview_screenshot_requested = pyqtSignal(str)
     terminal_command_requested = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
     agent_finished = pyqtSignal()
@@ -81,6 +87,8 @@ class AutonomousAgentWorker(QThread):
         self._confirm_results = {}
         self._preview_events = {}
         self._preview_results = {}
+        self._screenshot_events = {}
+        self._screenshot_results = {}
         effective_term_cb = terminal_callback if terminal_callback is not None else (
             self._emit_terminal_command if enable_ui_bridges else None
         )
@@ -91,6 +99,7 @@ class AutonomousAgentWorker(QThread):
             command_confirm_callback=self._request_command_confirmation if enable_ui_bridges else None,
             preview_js_callback=self._request_preview_js if enable_ui_bridges else None,
             runtime_errors=self.preview_errors,
+            screenshot_callback=self._request_preview_screenshot if enable_ui_bridges else None,
         )
         self.is_aborted = False
 
@@ -147,12 +156,36 @@ class AutonomousAgentWorker(QThread):
         if ev:
             ev.set()
 
+    def _request_preview_screenshot(self):
+        if self.is_aborted:
+            return None
+        req_id = f"snap_{int(time.time() * 1000)}_{threading.get_ident()}"
+        ev = threading.Event()
+        with self._pending_lock:
+            self._screenshot_events[req_id] = ev
+            self._screenshot_results[req_id] = None
+        self.preview_screenshot_requested.emit(req_id)
+        ev.wait(timeout=6.0)
+        with self._pending_lock:
+            res = self._screenshot_results.pop(req_id, None)
+            self._screenshot_events.pop(req_id, None)
+        return res
+
+    def resolve_preview_screenshot(self, req_id, path):
+        with self._pending_lock:
+            self._screenshot_results[req_id] = path
+            ev = self._screenshot_events.get(req_id)
+        if ev:
+            ev.set()
+
     def abort(self):
         self.is_aborted = True
         with self._pending_lock:
             for ev in self._confirm_events.values():
                 ev.set()
             for ev in self._preview_events.values():
+                ev.set()
+            for ev in self._screenshot_events.values():
                 ev.set()
 
     def _collect_workspace_context(self, max_total_chars=None, max_file_chars=60000):
@@ -343,6 +376,17 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
             return i18n.t("agent_action_create").replace("{fname}", fname), fpath
         elif tool_name == "edit_file":
             return i18n.t("agent_action_edit").replace("{fname}", fname), fpath
+        elif tool_name == "multi_edit_file":
+            n_edits = len(args.get("edits") or []) if isinstance(args.get("edits"), list) else 0
+            return f"✍️ {fname} ({n_edits} blok)" if fname else "✍️ Çoklu düzenleme", fpath
+        elif tool_name == "get_code_outline":
+            return f"🗺️ Sembol haritası: {fname}" if fname else "🗺️ Proje sembol haritası", fpath
+        elif tool_name == "capture_preview_screenshot":
+            return "📸 Canlı önizleme görüntüsü alınıyor", ""
+        elif tool_name == "inspect_project_environment":
+            return "🔎 Proje ortamı ve paketler inceleniyor", ""
+        elif tool_name == "run_runtime_smoke_test":
+            return "🧪 Çalıştırma doğrulama testi (Smoke Test)", ""
         elif tool_name == "read_file":
             return i18n.t("agent_action_read").replace("{fname}", fname), fpath
         elif tool_name == "delete_file":
@@ -1159,7 +1203,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                 )
 
                 if success and tool_name in (
-                    "initialize_project", "create_file", "edit_file", "delete_file", "rename_file", "copy_file",
+                    "initialize_project", "create_file", "edit_file", "multi_edit_file", "delete_file", "rename_file", "copy_file",
                     "download_google_font", "search_and_download_image", "search_and_download_sound",
                     "download_file_from_url", "add_cdn_library", "resolve_missing_assets_and_icons",
                     "audit_workspace_files", "execute_command", "install_package"

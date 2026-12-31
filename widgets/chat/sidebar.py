@@ -22,8 +22,35 @@ CHAT_HISTORY_DIR = os.path.expanduser("~/.config/ai-builder-qt6/chats")
 
 
 class ChatMessagesContainer(QWidget):
-    """QScrollArea içinde yatay taşmayı önlerken kartların dikeyde birbirine girmesini engelleyen konteyner."""
+    """QScrollArea içinde word-wrap kartların gerçek yüksekliğini viewport genişliğinde tam hesaplar.
+
+    Böylece uzun sohbetlerde kartlar daralıp yazıyı kesmez ve altta hayalet boşluk oluşmaz.
+    """
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        lay = self.layout()
+        if lay and width > 20:
+            h = lay.heightForWidth(width)
+            if h > 0:
+                return h
+        return super().sizeHint().height()
+
+    def sizeHint(self):
+        w = self.width()
+        if w <= 20 and self.parentWidget():
+            w = self.parentWidget().width()
+        if w > 20:
+            return QSize(w, self.heightForWidth(w))
+        return super().sizeHint()
+
     def minimumSizeHint(self):
+        w = self.width()
+        if w <= 20 and self.parentWidget():
+            w = self.parentWidget().width()
+        if w > 20:
+            return QSize(0, self.heightForWidth(w))
         s = super().minimumSizeHint()
         return QSize(0, s.height())
 
@@ -148,19 +175,29 @@ class ChatSidebarWidget(QWidget):
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
         self.messages_container = ChatMessagesContainer()
         self.messages_container.setMinimumWidth(0)
-        self.messages_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.messages_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.messages_layout = QVBoxLayout(self.messages_container)
-        self.messages_layout.setContentsMargins(2, 4, 4, 8)
+        self.messages_layout.setContentsMargins(2, 4, 4, 10)
         self.messages_layout.setSpacing(8)
-        self.messages_layout.addStretch(1)
         self.scroll.setWidget(self.messages_container)
         self.scroll.viewport().installEventFilter(self)
         sc_layout.addWidget(self.scroll, 1)
+
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(16)
+        self._relayout_timer.timeout.connect(self._do_relayout_messages)
+
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setInterval(24)
+        self._scroll_timer.timeout.connect(self._do_scroll_bottom)
 
         vbar = self.scroll.verticalScrollBar()
         vbar.valueChanged.connect(self._on_scroll_changed)
@@ -454,11 +491,34 @@ class ChatSidebarWidget(QWidget):
         return super().eventFilter(obj, event)
 
     def _sync_container_width(self):
+        self._do_relayout_messages()
+
+    def _schedule_relayout(self):
+        if not self._relayout_timer.isActive():
+            self._relayout_timer.start()
+
+    def _do_relayout_messages(self):
         vw = self.scroll.viewport().width()
-        if vw > 20:
-            self.messages_container.setFixedWidth(vw)
-            self.messages_layout.activate()
-            self.messages_container.updateGeometry()
+        if vw <= 20:
+            return
+        self.messages_container.setMinimumHeight(0)
+        self.messages_container.setMaximumHeight(16777215)
+        self.messages_layout.invalidate()
+        self.messages_layout.activate()
+        h = self.messages_container.heightForWidth(vw)
+        if h > 0:
+            self.messages_container.setFixedHeight(h)
+        self.messages_container.updateGeometry()
+        if not self.user_scrolled_up and not self._scroll_timer.isActive():
+            self._scroll_timer.start()
+
+    def _do_scroll_bottom(self):
+        if self.user_scrolled_up:
+            return
+        self._programmatic_scroll = True
+        vbar = self.scroll.verticalScrollBar()
+        vbar.setValue(vbar.maximum())
+        self._programmatic_scroll = False
 
     def set_chat_font_size(self, size):
         if hasattr(self, "txt_input") and hasattr(self.txt_input, "set_font_size"):
@@ -542,17 +602,12 @@ class ChatSidebarWidget(QWidget):
             self.btn_jump_bottom.setVisible(self.agent_worker is not None and self.agent_worker.isRunning())
 
     def _scroll_to_bottom(self, force=False):
-        self._sync_container_width()
         if force:
             self.user_scrolled_up = False
             self.btn_jump_bottom.hide()
+        self._schedule_relayout()
         if not self.user_scrolled_up:
-            def _do_scroll():
-                self._programmatic_scroll = True
-                vbar = self.scroll.verticalScrollBar()
-                vbar.setValue(vbar.maximum())
-                self._programmatic_scroll = False
-            QTimer.singleShot(10, _do_scroll)
+            self._scroll_timer.start()
 
     def handle_preview_errors(self, error_list):
         if not error_list:
@@ -566,7 +621,8 @@ class ChatSidebarWidget(QWidget):
         card.fix_all_requested.connect(lambda p: self.start_healing(p))
         card.delete_requested.connect(self._delete_chat_widget)
         self.chat_items.append(card)
-        self.messages_layout.insertWidget(self.messages_layout.count() - 1, card)
+        self.messages_layout.addWidget(card)
+        card.show()
         self._scroll_to_bottom(force=True)
         self._save_chat_history()
 
@@ -622,7 +678,7 @@ class ChatSidebarWidget(QWidget):
                     b = MessageBubble(t, clean_txt, timestamp=item.get("time", ""), font_size=chat_font)
                     b.delete_requested.connect(self._delete_chat_widget)
                     self.chat_items.append(b)
-                    self.messages_layout.insertWidget(self.messages_layout.count() - 1, b)
+                    self.messages_layout.addWidget(b)
             self._scroll_to_bottom(force=True)
         except Exception as e:
             print("Sohbet geçmişi yüklenemedi:", e)
@@ -796,6 +852,31 @@ class ChatSidebarWidget(QWidget):
                 pass
         worker.resolve_preview_js(req_id, None)
 
+    def _on_preview_screenshot_requested(self, req_id):
+        worker = self.agent_worker
+        if not worker:
+            return
+        main_win = self.window()
+        workspace = getattr(main_win, "workspace", None)
+        snap_path = None
+        if workspace:
+            try:
+                snap_dir = os.path.expanduser("~/.cache/linux-ai-builder/previews")
+                os.makedirs(snap_dir, mode=0o700, exist_ok=True)
+                out_file = os.path.join(snap_dir, f"agent_snap_{int(time.time() * 1000)}.png")
+                saved = False
+                if getattr(workspace, "preview_mode", "web") == "native" and hasattr(workspace, "native_preview"):
+                    saved = bool(workspace.native_preview.capture_snapshot(out_file))
+                elif hasattr(workspace, "web_engine") and workspace.web_engine.isVisible():
+                    pix = workspace.web_engine.grab()
+                    if not pix.isNull():
+                        saved = bool(pix.save(out_file, "PNG"))
+                if saved and os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
+                    snap_path = out_file
+            except Exception:
+                snap_path = None
+        worker.resolve_preview_screenshot(req_id, snap_path)
+
     def _on_file_creation_started(self, rel_path):
         main_win = self.window()
         workspace = getattr(main_win, "workspace", None)
@@ -904,8 +985,10 @@ class ChatSidebarWidget(QWidget):
         self.current_trace_card.update_ui_theme(settings.get_effective_theme())
         self.current_trace_card.file_open_requested.connect(self._open_target_file)
         self.current_trace_card.delete_requested.connect(self._delete_chat_widget)
+        self.current_trace_card.size_changed.connect(self._schedule_relayout)
         self.chat_items.append(self.current_trace_card)
-        self.messages_layout.insertWidget(self.messages_layout.count() - 1, self.current_trace_card)
+        self.messages_layout.addWidget(self.current_trace_card)
+        self.current_trace_card.show()
 
         self.current_assistant_bubble = None
         if settings.get("reasoning_enabled", True):
@@ -945,6 +1028,7 @@ class ChatSidebarWidget(QWidget):
         worker.file_modified_signal.connect(self._on_file_modified)
         worker.command_confirm_requested.connect(self._on_command_confirm_requested)
         worker.preview_js_requested.connect(self._on_preview_js_requested)
+        worker.preview_screenshot_requested.connect(self._on_preview_screenshot_requested)
         if workspace and hasattr(workspace, "terminal_dock"):
             worker.terminal_command_requested.connect(workspace.terminal_dock.send_command)
         worker.error_occurred.connect(self._on_error)
@@ -1089,7 +1173,8 @@ class ChatSidebarWidget(QWidget):
         bubble = MessageBubble(role, text, font_size=font_size)
         bubble.delete_requested.connect(self._delete_chat_widget)
         self.chat_items.append(bubble)
-        self.messages_layout.insertWidget(self.messages_layout.count() - 1, bubble)
+        self.messages_layout.addWidget(bubble)
+        bubble.show()
         self._scroll_to_bottom(force=(role == "user"))
         self._save_chat_history()
         return bubble

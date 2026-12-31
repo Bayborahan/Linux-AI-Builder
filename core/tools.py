@@ -1,3 +1,5 @@
+import ast
+import difflib
 import html
 import os
 import re
@@ -16,6 +18,7 @@ import glob
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
 from core.env_utils import clean_subprocess_env
+from core.error_parser import UniversalErrorParser
 from core.settings_manager import settings
 
 _WALK_IGNORED_DIRS = frozenset({
@@ -78,6 +81,7 @@ class ToolRegistry:
         command_confirm_callback=None,
         preview_js_callback=None,
         runtime_errors=None,
+        screenshot_callback=None,
     ):
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.web_engine_view = web_engine_view
@@ -85,6 +89,7 @@ class ToolRegistry:
         self.workspace_changed_callback = workspace_changed_callback
         self.command_confirm_callback = command_confirm_callback
         self.preview_js_callback = preview_js_callback
+        self.screenshot_callback = screenshot_callback
         self.runtime_errors = [str(e).strip() for e in (runtime_errors or []) if str(e).strip()]
         self.pending_multimodal_files = []
 
@@ -221,15 +226,100 @@ class ToolRegistry:
         rel = os.path.relpath(full_path, self.workspace_dir)
         return f"✓ Dosya oluşturuldu: {rel} ({len(str(content))} karakter). Projedeki sıradaki dosyaya veya adıma geç."
 
-    def read_file(self, file_path):
+    def read_file(self, file_path, start_line=None, end_line=None):
         full_path = self._resolve_path(file_path)
         if not os.path.exists(full_path):
             return f"Hata: '{file_path}' dosyası bulunamadı."
         try:
             with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                return f.read()
+                raw = f.read()
+            lines = raw.splitlines()
+            total = len(lines)
+            if total == 0:
+                return f"--- FILE: {os.path.relpath(full_path, self.workspace_dir)} (0 satır, boş dosya) ---"
+
+            s_idx = 1
+            e_idx = total
+            if start_line is not None:
+                try:
+                    s_idx = max(1, min(total, int(start_line)))
+                except (ValueError, TypeError):
+                    s_idx = 1
+            if end_line is not None:
+                try:
+                    e_idx = max(s_idx, min(total, int(end_line)))
+                except (ValueError, TypeError):
+                    e_idx = total
+            elif start_line is not None:
+                e_idx = min(total, s_idx + 199)
+            elif total > 600:
+                e_idx = 600
+
+            rel = os.path.relpath(full_path, self.workspace_dir)
+            numbered = "\n".join(f"{i} | {lines[i - 1]}" for i in range(s_idx, e_idx + 1))
+            trunc_hint = ""
+            if e_idx < total:
+                trunc_hint = f"\n... [{total - e_idx} satır daha var — devamı için read_file(file_path='{rel}', start_line={e_idx + 1}, end_line={min(total, e_idx + 200)}) çağır]"
+            return f"--- FILE: {rel} (Satır {s_idx}-{e_idx} / {total}) ---\n{numbered}{trunc_hint}"
         except Exception as e:
             return f"Hata: {str(e)}"
+
+    @staticmethod
+    def _find_closest_snippet(content, search_string, window=10):
+        """Eşleşmeyen edit_file çağrısında dosyadaki en yakın satır bloğunu numaralı olarak bulur."""
+        lines = content.splitlines()
+        if not lines:
+            return ""
+        clean_search = HybridCodeParser.strip_line_numbers(search_string or "").strip()
+        if not clean_search:
+            return ""
+        probe = next((l.strip() for l in clean_search.splitlines() if l.strip()), "")
+        if not probe:
+            return ""
+
+        best_idx = 0
+        best_score = -1.0
+        for i, line in enumerate(lines):
+            cand = line.strip()
+            if not cand:
+                continue
+            score = difflib.SequenceMatcher(None, probe, cand).ratio()
+            if probe in cand or cand in probe:
+                score += 0.25
+            if score > best_score:
+                best_score = score
+                best_idx = i
+
+        if best_score < 0.25:
+            return ""
+        start = max(0, best_idx - 2)
+        end = min(len(lines), start + window)
+        return "\n".join(f"{idx + 1} | {lines[idx]}" for idx in range(start, end))
+
+    @staticmethod
+    def _build_post_edit_preview(orig_content, new_content, max_lines=24):
+        """KV-Cache dostu taze bağlam: değişen satır aralığının kısa numaralı önizlemesini döner."""
+        old_l = orig_content.splitlines()
+        new_l = new_content.splitlines()
+        matcher = difflib.SequenceMatcher(None, old_l, new_l)
+        changed_start = None
+        changed_end = None
+        for tag, _a1, _a2, b1, b2 in matcher.get_opcodes():
+            if tag != "equal":
+                if changed_start is None:
+                    changed_start = b1
+                changed_end = b2
+        if changed_start is None or not new_l:
+            return ""
+        lo = max(0, changed_start - 2)
+        hi = min(len(new_l), max(changed_end + 2, lo + 1))
+        truncated = False
+        if hi - lo > max_lines:
+            hi = lo + max_lines
+            truncated = True
+        snippet = "\n".join(f"{idx + 1} | {new_l[idx]}" for idx in range(lo, hi))
+        suffix = "\n... (devamı kesildi)" if truncated else ""
+        return f"\n[Güncel Satırlar {lo + 1}-{hi}/{len(new_l)}]:\n{snippet}{suffix}"
 
     def edit_file(self, file_path, search_string="", replace_string=""):
         full_path = self._resolve_path(file_path)
@@ -241,13 +331,157 @@ class ToolRegistry:
 
         new_content = HybridCodeParser.smart_replace_code(content, search_string, replace_string)
         if new_content == content and search_string.strip() != replace_string.strip():
-            return f"Hata: Aranan kod bloğu '{os.path.basename(full_path)}' içinde eşleşmedi. Lütfen satırları kontrol edip tekrar dene."
+            rel = os.path.relpath(full_path, self.workspace_dir)
+            hint = self._find_closest_snippet(content, search_string)
+            hint_block = f"\n\n[Dosyadaki En Yakın Satırlar ({rel})]:\n{hint}" if hint else ""
+            return (
+                f"Hata: Aranan kod bloğu '{os.path.basename(full_path)}' içinde eşleşmedi. "
+                f"Lütfen aşağıdaki gerçek satırları kontrol edip `search_string`'i birebir yazarak tekrar dene.{hint_block}"
+            )
 
         with open(full_path, "w", encoding="utf-8") as f:
             f.write(new_content)
 
         rel = os.path.relpath(full_path, self.workspace_dir)
-        return f"✓ '{rel}' dosyası cerrahi olarak güncellendi."
+        preview = self._build_post_edit_preview(content, new_content)
+        return f"✓ '{rel}' dosyası cerrahi olarak güncellendi.{preview}"
+
+    def multi_edit_file(self, file_path, edits=None):
+        """Tek dosyada birden fazla search/replace bloğunu atomik (ya hep ya hiç) olarak uygular."""
+        full_path = self._resolve_path(file_path)
+        if not os.path.exists(full_path):
+            return f"Hata: '{os.path.basename(file_path)}' dosyası bulunamadı."
+        if not isinstance(edits, list) or not edits:
+            return "Hata: 'edits' en az bir {'search_string': ..., 'replace_string': ...} öğesi içeren liste olmalıdır."
+
+        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+            orig_content = f.read()
+
+        cur_content = orig_content
+        applied = 0
+        rel = os.path.relpath(full_path, self.workspace_dir)
+        for idx, item in enumerate(edits, 1):
+            if not isinstance(item, dict):
+                return f"Hata: edits[{idx}] geçerli bir nesne değil. Hiçbir değişiklik diske yazılmadı."
+            s_str = str(item.get("search_string", ""))
+            r_str = str(item.get("replace_string", ""))
+            if not s_str:
+                return f"Hata: edits[{idx}] içinde 'search_string' boş. Hiçbir değişiklik diske yazılmadı."
+            updated = HybridCodeParser.smart_replace_code(cur_content, s_str, r_str)
+            if updated == cur_content and s_str.strip() != r_str.strip():
+                hint = self._find_closest_snippet(cur_content, s_str)
+                hint_block = f"\n\n[En Yakın Satırlar ({rel})]:\n{hint}" if hint else ""
+                return (
+                    f"Hata: edits[{idx}] bloğu '{rel}' içinde eşleşmedi (atomik geri alma: dosya değiştirilmedi).{hint_block}"
+                )
+            cur_content = updated
+            applied += 1
+
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(cur_content)
+
+        preview = self._build_post_edit_preview(orig_content, cur_content)
+        return f"✓ '{rel}' dosyasında {applied} adet cerrahi düzenleme atomik olarak uygulandı.{preview}"
+
+    @staticmethod
+    def _outline_single_file(full_path, rel_path):
+        ext = os.path.splitext(full_path)[1].lower()
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                src = f.read(120000)
+        except Exception:
+            return []
+
+        entries = []
+        if ext in (".py", ".pyw"):
+            try:
+                tree = ast.parse(src, filename=rel_path)
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef):
+                        bases = [ast.unparse(b) for b in node.bases] if hasattr(ast, "unparse") else []
+                        b_str = f"({', '.join(bases)})" if bases else ""
+                        entries.append(f"  L{node.lineno}: class {node.name}{b_str}")
+                        for sub in node.body:
+                            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                args = [a.arg for a in sub.args.args[:6]]
+                                entries.append(f"    L{sub.lineno}: def {sub.name}({', '.join(args)})")
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        args = [a.arg for a in node.args.args[:6]]
+                        entries.append(f"  L{node.lineno}: def {node.name}({', '.join(args)})")
+                if entries:
+                    return entries
+            except SyntaxError:
+                pass
+            for ln, line in enumerate(src.splitlines(), 1):
+                m = re.match(r'^(\s*)(?:async\s+)?(class|def)\s+([A-Za-z_][A-Za-z0-9_]*)', line)
+                if m:
+                    indent = "    " if m.group(1) else "  "
+                    entries.append(f"{indent}L{ln}: {m.group(2)} {m.group(3)}")
+            return entries
+
+        if ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+            for ln, line in enumerate(src.splitlines(), 1):
+                s = line.strip()
+                m = (
+                    re.match(r'^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)', s)
+                    or re.match(r'^(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)', s)
+                    or re.match(r'^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>', s)
+                    or re.match(r'^(?:export\s+)?(?:interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)', s)
+                )
+                if m:
+                    entries.append(f"  L{ln}: {s[:90]}")
+            return entries
+
+        if ext in (".rs", ".go", ".c", ".cpp", ".cc", ".h", ".hpp", ".java", ".cs", ".php"):
+            pat = re.compile(
+                r'^\s*(?:'
+                r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl)\s+[A-Za-z_][A-Za-z0-9_<>:]*'
+                r'|func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*'
+                r'|type\s+[A-Za-z_][A-Za-z0-9_]*\s+(?:struct|interface)'
+                r'|(?:public|private|protected|static|final|abstract|\s)*(?:class|interface|struct|enum|function)\s+[A-Za-z_][A-Za-z0-9_]*'
+                r')'
+            )
+            for ln, line in enumerate(src.splitlines(), 1):
+                if pat.match(line):
+                    entries.append(f"  L{ln}: {line.strip()[:90]}")
+            return entries
+
+        return entries
+
+    def get_code_outline(self, file_path="", max_files=30):
+        """Projedeki (veya belirtilen dosyadaki) sınıf, fonksiyon ve sembollerin satır numaralı haritasını çıkarır."""
+        supported = {
+            ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+            ".rs", ".go", ".c", ".cpp", ".cc", ".h", ".hpp", ".java", ".cs", ".php",
+        }
+        if file_path:
+            full_p = self._resolve_path(file_path)
+            if not os.path.isfile(full_p):
+                return f"Hata: '{file_path}' dosyası bulunamadı."
+            rel = os.path.relpath(full_p, self.workspace_dir)
+            items = self._outline_single_file(full_p, rel)
+            if not items:
+                return f"ℹ️ '{rel}' içinde ayrıştırılabilir sınıf/fonksiyon sembolü bulunamadı."
+            return f"🗺️ [Sembol Haritası — {rel}]:\n" + "\n".join(items[:120])
+
+        out = []
+        file_count = 0
+        for root, dirs, files in os.walk(self.workspace_dir):
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_IGNORED_DIRS)
+            for f in sorted(files):
+                if os.path.splitext(f)[1].lower() not in supported:
+                    continue
+                if file_count >= max_files:
+                    break
+                fp = os.path.join(root, f)
+                rel = os.path.relpath(fp, self.workspace_dir)
+                items = self._outline_single_file(fp, rel)
+                if items:
+                    file_count += 1
+                    out.append(f"📄 {rel}:\n" + "\n".join(items[:35]))
+        if not out:
+            return "ℹ️ Proje içinde sembol haritası çıkarılacak kaynak dosya bulunamadı."
+        return f"🗺️ [Proje Sembol Haritası — {file_count} dosya]:\n" + "\n".join(out)
 
     def delete_file(self, file_path):
         full_path = self._resolve_path(file_path)
@@ -1239,3 +1473,262 @@ class ToolRegistry:
         if not issues:
             return f"✓ {os.path.basename(file_path)}: Sentaks ve yapı denetimi HATASIZ."
         return "❌ Sentaks Sorunları:\n" + "\n".join(f"- Satır {i['line']}: {i['message']}" for i in issues)
+
+    def inspect_project_environment(self):
+        """Projenin çalışma ortamını, Python/Node bağımlılık durumunu, kurulu derleyicileri ve ekran/GPU bilgisini özetler."""
+        from core.native_preview import _pick_python_executable, detect_native_gui_project
+
+        lines = ["🔎 [Proje Ortamı & Bağımlılık Denetimi]:"]
+        native_spec = detect_native_gui_project(self.workspace_dir)
+        if native_spec:
+            lines.append(f"- Algılanan Native GUI: {native_spec.get('label')} (giriş: {native_spec.get('entry')})")
+
+        py_bin = _pick_python_executable(self.workspace_dir)
+        env = clean_subprocess_env(strip_ide_venv=True, project_dir=self.workspace_dir)
+        py_ver = ""
+        try:
+            r = subprocess.run([py_bin, "--version"], capture_output=True, text=True, timeout=4, env=env)
+            py_ver = (r.stdout or r.stderr or "").strip()
+        except Exception:
+            pass
+        has_local_venv = any(
+            os.path.isfile(os.path.join(self.workspace_dir, p))
+            for p in ("venv/bin/python", ".venv/bin/python", "env/bin/python")
+        )
+        lines.append(f"- Python: {py_bin} ({py_ver or 'bilinmiyor'}) | Proje venv: {'EVET' if has_local_venv else 'YOK (sistem Python)'}")
+
+        # requirements.txt içindeki paketlerin kurulu/eksik kontrolü
+        req_file = os.path.join(self.workspace_dir, "requirements.txt")
+        if os.path.isfile(req_file):
+            req_pkgs = []
+            try:
+                with open(req_file, "r", encoding="utf-8", errors="replace") as rf:
+                    for raw_l in rf:
+                        s = raw_l.split("#", 1)[0].strip()
+                        if not s or s.startswith("-"):
+                            continue
+                        pkg_name = re.split(r'[<>=!~;\[\s]', s, maxsplit=1)[0].strip()
+                        if pkg_name:
+                            req_pkgs.append(pkg_name)
+            except Exception:
+                pass
+            if req_pkgs:
+                probe_code = (
+                    "import importlib.metadata as m, json, sys\n"
+                    "out = {}\n"
+                    "for p in sys.argv[1:]:\n"
+                    "    try: out[p] = m.version(p)\n"
+                    "    except Exception: out[p] = None\n"
+                    "print(json.dumps(out))\n"
+                )
+                try:
+                    pr = subprocess.run(
+                        [py_bin, "-c", probe_code] + req_pkgs[:30],
+                        capture_output=True, text=True, timeout=6, env=env,
+                    )
+                    if pr.returncode == 0 and pr.stdout.strip():
+                        status_map = json.loads(pr.stdout.strip())
+                        ok_list = [f"{k}=={v}" for k, v in status_map.items() if v]
+                        miss_list = [k for k, v in status_map.items() if not v]
+                        if ok_list:
+                            lines.append(f"- Kurulu Python paketleri: {', '.join(ok_list)}")
+                        if miss_list:
+                            lines.append(f"- ❌ EKSİK Python paketleri (requirements.txt): {', '.join(miss_list)}")
+                except Exception:
+                    lines.append(f"- requirements.txt paketleri: {', '.join(req_pkgs[:20])}")
+
+        # Node.js / package.json kontrolü
+        pkg_json = os.path.join(self.workspace_dir, "package.json")
+        if os.path.isfile(pkg_json):
+            has_nm = os.path.isdir(os.path.join(self.workspace_dir, "node_modules"))
+            try:
+                with open(pkg_json, "r", encoding="utf-8", errors="replace") as pf:
+                    pj = json.load(pf)
+                deps = list((pj.get("dependencies") or {}).keys())
+                dev_deps = list((pj.get("devDependencies") or {}).keys())
+                lines.append(
+                    f"- package.json: {len(deps)} dep, {len(dev_deps)} devDep | node_modules: {'VAR' if has_nm else 'YOK'}"
+                )
+            except Exception:
+                lines.append(f"- package.json mevcut | node_modules: {'VAR' if has_nm else 'YOK'}")
+
+        # Kurulu araçlar & ekran arka ucu
+        tools_avail = [t for t in ("node", "npm", "gcc", "g++", "rustc", "cargo", "go", "php", "java", "javac", "xvfb-run", "Xvfb", "Xephyr", "ffmpeg") if shutil.which(t)]
+        lines.append(f"- Kurulu sistem araçları: {', '.join(tools_avail) or 'yok'}")
+        disp = os.environ.get("DISPLAY") or ""
+        wdisp = os.environ.get("WAYLAND_DISPLAY") or ""
+        lines.append(f"- Ekran oturumu: DISPLAY={disp or '(yok)'}, WAYLAND={wdisp or '(yok)'}")
+        return "\n".join(lines)
+
+    def run_runtime_smoke_test(self, entry_command="", timeout_sec=5):
+        """Projeyi izole ortamda (gerekirse Xvfb ile) kısa süreli çalıştırır, çökme/traceback/çıkış kodunu ayrıştırıp döner."""
+        from core.native_preview import build_native_project, detect_native_gui_project, terminate_process_group
+        from core.project_runner import ProjectRunner
+
+        try:
+            dur = max(2.0, min(float(timeout_sec or 5), 15.0))
+        except (ValueError, TypeError):
+            dur = 5.0
+
+        clean_custom = str(entry_command or "").strip()
+        if clean_custom:
+            for pattern in DANGEROUS_COMMAND_PATTERNS:
+                if re.search(pattern, clean_custom):
+                    return f"Hata (Güvenlik Kalkanı): Bu smoke-test komutu ('{clean_custom}') güvenlik nedeniyle engellendi."
+
+        if not settings.get("agent_auto_execute", True):
+            label_cmd = clean_custom or "auto-detect smoke test"
+            if self.command_confirm_callback:
+                if not bool(self.command_confirm_callback("execute_command", f"[smoke-test] {label_cmd}")):
+                    return "Hata (Kullanıcı Reddi): Çalıştırma testi kullanıcı tarafından reddedildi."
+            else:
+                return "Hata (İzin Gerekli): Otomatik komut çalıştırma kapalı (`agent_auto_execute=False`)."
+
+        env = clean_subprocess_env(strip_ide_venv=True, project_dir=self.workspace_dir)
+        argv = None
+        use_shell = False
+        is_gui = False
+        cmd_desc = clean_custom
+
+        if clean_custom:
+            use_shell = True
+        else:
+            native_spec = detect_native_gui_project(self.workspace_dir)
+            if native_spec:
+                is_gui = True
+                ok, built_argv, build_out = build_native_project(self.workspace_dir, native_spec)
+                if not ok or not built_argv:
+                    parsed_b = UniversalErrorParser.extract_errors_from_output(
+                        build_out, project_dir=self.workspace_dir, source_tag="BUILD"
+                    )
+                    err_lines = "\n".join(f"- {e['file']}:{e['line']} {e['message']}" for e in parsed_b[:6]) or build_out[:1200]
+                    return f"❌ Smoke Test Derleme Hatası:\n{err_lines}"
+                argv = built_argv
+                if shutil.which("xvfb-run"):
+                    argv = ["xvfb-run", "-a", "-s", "-screen 0 800x600x24"] + argv
+                cmd_desc = " ".join(argv)
+            else:
+                act_type, run_cmd = ProjectRunner.detect_run_action(self.workspace_dir)
+                if act_type == "preview":
+                    return (
+                        "ℹ️ Bu proje statik/web önizleme projesi. Web projelerinde çalışma zamanı doğrulaması için "
+                        "`check_errors()`, `inspect_preview_dom()`, `simulate_ui_interaction()` veya `capture_preview_screenshot()` kullan."
+                    )
+                clean_custom = run_cmd
+                use_shell = True
+                cmd_desc = run_cmd
+
+        self._emit_terminal_preview(f"[smoke-test {dur:.0f}s] {cmd_desc}")
+        proc = None
+        timed_out = False
+        stdout_txt = ""
+        stderr_txt = ""
+        rc = 0
+        try:
+            proc = subprocess.Popen(
+                clean_custom if use_shell else argv,
+                shell=use_shell,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=self.workspace_dir,
+                env=env,
+                start_new_session=True,
+            )
+            try:
+                stdout_txt, stderr_txt = proc.communicate(timeout=dur)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                terminate_process_group(proc)
+                try:
+                    stdout_txt, stderr_txt = proc.communicate(timeout=1.5)
+                except Exception:
+                    stdout_txt, stderr_txt = "", ""
+                rc = 0
+        except FileNotFoundError as e:
+            return f"Hata: Çalıştırılacak komut/yorumlayıcı bulunamadı: {str(e)}"
+        except Exception as e:
+            terminate_process_group(proc)
+            return f"Hata (Smoke Test): {str(e)}"
+
+        combined = "\n".join(x for x in (stdout_txt.strip(), stderr_txt.strip()) if x).strip()
+        parsed = UniversalErrorParser.extract_errors_from_output(
+            combined, project_dir=self.workspace_dir, source_tag="SMOKE_TEST"
+        )
+        err_items = [p for p in parsed if p["level"] == "error"]
+
+        if rc != 0 or err_items:
+            summary_lines = [f"❌ Smoke Test HATA TESPİT ETTİ (Çıkış Kodu: {rc}, Komut: `{cmd_desc}`):"]
+            if err_items:
+                for it in err_items[:6]:
+                    loc = f"{it['file']}:{it['line']} — " if it["file"] else ""
+                    summary_lines.append(f"- {loc}{it['message'][:450]}")
+            elif combined:
+                summary_lines.append(combined[-1500:])
+            return "\n".join(summary_lines)
+
+        if timed_out:
+            note = "GUI/oyun döngüsü" if is_gui else "uzun süreli süreç"
+            tail_out = f"\n[Çıktı Özeti]:\n{combined[:800]}" if combined else ""
+            return f"✓ Smoke Test BAŞARILI: Uygulama ({note}) {dur:.1f} saniye boyunca çökmeden çalıştı (`{cmd_desc}`).{tail_out}"
+
+        tail_out = f"\n[Çıktı]:\n{combined[:1200]}" if combined else "\n(Çıktı yok)"
+        return f"✓ Smoke Test BAŞARILI: Çıkış Kodu 0 (`{cmd_desc}`).{tail_out}"
+
+    def capture_preview_screenshot(self, note=""):
+        """Canlı Web veya Native GUI önizlemesinin ekran görüntüsünü yakalar, siyah/boş ekran analizi yapar ve Vision kanalına ekler."""
+        if not self.screenshot_callback:
+            return "Hata: Canlı önizleme ekran görüntüsü köprüsü şu an kullanılamıyor (önizleme paneli kapalı olabilir)."
+        try:
+            snap_path = self.screenshot_callback()
+        except Exception as e:
+            return f"Hata: Önizleme ekran görüntüsü alınamadı: {str(e)}"
+
+        if not snap_path or not os.path.isfile(snap_path) or os.path.getsize(snap_path) == 0:
+            return (
+                "Hata: Önizleme ekran görüntüsü yakalanamadı. Önizleme paneli henüz yüklenmemiş veya boş olabilir; "
+                "önce projenin çalıştığından emin ol."
+            )
+
+        if snap_path not in self.pending_multimodal_files:
+            self.pending_multimodal_files.append(snap_path)
+
+        vis_info = self._analyze_image_file(snap_path)
+        blank_warning = ""
+        try:
+            from PyQt6.QtGui import QImage
+            qimg = QImage(snap_path)
+            if not qimg.isNull():
+                small = qimg.scaled(32, 32)
+                dark_px = 0
+                same_px = 0
+                total_px = small.width() * small.height()
+                first_rgb = small.pixelColor(0, 0)
+                for y in range(small.height()):
+                    for x in range(small.width()):
+                        c = small.pixelColor(x, y)
+                        if c.red() < 22 and c.green() < 22 and c.blue() < 22:
+                            dark_px += 1
+                        if abs(c.red() - first_rgb.red()) < 8 and abs(c.green() - first_rgb.green()) < 8 and abs(c.blue() - first_rgb.blue()) < 8:
+                            same_px += 1
+                if total_px > 0:
+                    dark_ratio = dark_px / total_px
+                    flat_ratio = same_px / total_px
+                    if dark_ratio >= 0.94:
+                        blank_warning = (
+                            f"\n⚠️ GÖRSEL UYARI: Önizleme ekranının %{int(dark_ratio * 100)}'ü tamamen SİYAH görünüyor! "
+                            "Muhtemel kamera/ışık/render/başlatma veya boş canvas sorunu var — kodu inceleyip düzelt."
+                        )
+                    elif flat_ratio >= 0.97:
+                        blank_warning = (
+                            f"\n⚠️ GÖRSEL UYARI: Önizleme ekranının %{int(flat_ratio * 100)}'ü tek düz renk (boş sahne) görünüyor."
+                        )
+        except Exception:
+            pass
+
+        note_txt = f" ({note})" if note else ""
+        return (
+            f"📸 Canlı Önizleme ekran görüntüsü yakalandı ve Vision kanalına eklendi{note_txt}.\n"
+            f"{vis_info}{blank_warning}"
+        )

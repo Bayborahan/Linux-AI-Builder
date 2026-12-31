@@ -56,12 +56,55 @@ AGENT_TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
-            "name": "read_file",
-            "description": "Reads the content of a file in the project.",
+            "name": "multi_edit_file",
+            "description": "Applies multiple surgical search/replace edits to a single file atomically (all-or-nothing) in one tool call. Ideal for updating imports, constants, and functions in the same file without multiple turns.",
             "parameters": {
                 "type": "object",
-                "properties": {"file_path": {"type": "string", "description": "File path to read"}},
+                "properties": {
+                    "file_path": {"type": "string", "description": "Relative path of the file to edit"},
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of {search_string, replace_string} replacements",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "search_string": {"type": "string", "description": "Exact existing code block to find"},
+                                "replace_string": {"type": "string", "description": "Replacement code block"}
+                            },
+                            "required": ["search_string", "replace_string"]
+                        }
+                    }
+                },
+                "required": ["file_path", "edits"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Reads a file with line numbers (e.g. '42 | def update()'). Supports optional start_line and end_line to inspect exact sections of large files without bloating context.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "File path to read"},
+                    "start_line": {"type": "integer", "description": "Optional 1-based starting line number"},
+                    "end_line": {"type": "integer", "description": "Optional 1-based ending line number (inclusive)"}
+                },
                 "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_code_outline",
+            "description": "Returns a compact line-numbered structural map of all classes, methods, functions, structs, and interfaces across the project (or a single file). Use this to quickly locate symbols across multi-file projects.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "Optional relative path to outline only one file; omit to outline the entire project"}
+                }
             }
         }
     },
@@ -351,6 +394,41 @@ AGENT_TOOLS_SCHEMA = [
                 "type": "object",
                 "properties": {"file_path": {"type": "string", "description": "File to check"}},
                 "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "capture_preview_screenshot",
+            "description": "Captures a live PNG screenshot of the currently active Web or Native Desktop GUI preview, attaches it to your Vision input, and warns if the screen is blank/black. Ideal for visually verifying 3D games, web layouts, and desktop apps.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note": {"type": "string", "description": "Optional short label for what you are visually checking"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_project_environment",
+            "description": "Inspects the project runtime environment in one call: Python interpreter/venv, installed vs missing requirements.txt packages, package.json/node_modules status, installed compilers/tools, and X11/Wayland display state.",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_runtime_smoke_test",
+            "description": "Runs the project (Python, C/C++, Rust, Go, CLI, or headless/Xvfb GUI game) for a few seconds in an isolated process and returns parsed runtime tracebacks, exit code, and stderr/stdout. Use this to verify real runtime behavior instead of relying only on static syntax checks.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry_command": {"type": "string", "description": "Optional custom run command; omit to auto-detect project entry point"},
+                    "timeout_sec": {"type": "number", "description": "Seconds to run before stopping long-lived apps/games (2-15, default 5)"}
+                }
             }
         }
     },

@@ -807,6 +807,159 @@ class TestRegressionsV105(unittest.TestCase):
             self.assertEqual(spec_p3d["kind"], "python_gui")
             self.assertEqual(spec_p3d["entry"], "main.py")
 
+    def test_chat_sidebar_layout_no_clipping_or_bottom_void(self):
+        from widgets.chat.sidebar import ChatSidebarWidget
+        from widgets.chat.cards import AgentExecutionTraceCard
+
+        app = _ensure_test_qapp()
+        sb = ChatSidebarWidget()
+        sb.resize(340, 800)
+        sb.show()
+        app.processEvents()
+
+        sb._add_message("user", "Merhaba! Oyunu test edelim.")
+        sb._do_relayout_messages()
+        app.processEvents()
+        self.assertGreater(sb.chat_items[0].height(), 30)
+        self.assertLess(sb.messages_container.height(), 160)
+
+        for t in range(3):
+            tc = AgentExecutionTraceCard()
+            tc.size_changed.connect(sb._schedule_relayout)
+            sb.chat_items.append(tc)
+            sb.messages_layout.addWidget(tc)
+            tc.show()
+            for s in range(8):
+                tc.update_stage(
+                    f"step_{t}_{s}", "tool",
+                    f"✍️ Dosya düzenleniyor: src/modules/handler_{s}.py",
+                    f"Satır 100-140 arası çarpışma fiziği güncellendi ({s})",
+                    "completed",
+                    f"src/modules/handler_{s}.py",
+                )
+            sb._add_message("assistant", f"Tur {t} tamamlandı.")
+
+        sb._do_relayout_messages()
+        app.processEvents()
+        cont_h = sb.messages_container.height()
+        last_bottom = sb.chat_items[-1].geometry().bottom()
+        self.assertLessEqual(cont_h - last_bottom, 20)
+
+        for w in sb.chat_items:
+            hfw = w.heightForWidth(w.width()) if w.hasHeightForWidth() else w.sizeHint().height()
+            self.assertGreaterEqual(w.height(), hfw - 2)
+
+        for w in sb.chat_items:
+            if isinstance(w, AgentExecutionTraceCard):
+                w._toggle_expand()
+        sb._do_relayout_messages()
+        app.processEvents()
+        self.assertLess(sb.messages_container.height(), cont_h)
+        self.assertLessEqual(sb.messages_container.height() - sb.chat_items[-1].geometry().bottom(), 20)
+
+        sb.cleanup_workers()
+        sb.deleteLater()
+
+    def test_agent_mastery_tools_v107(self):
+        from PyQt6.QtGui import QImage, QColor
+        from core.llm_client import AGENT_TOOLS_SCHEMA
+        from core.agent_engine import ALLOWED_AGENT_TOOLS
+
+        # Schema <-> Allowlist <-> ToolRegistry parity check
+        with tempfile.TemporaryDirectory() as ws:
+            reg = ToolRegistry(workspace_dir=ws)
+            for item in AGENT_TOOLS_SCHEMA:
+                t_name = item["function"]["name"]
+                self.assertIn(t_name, ALLOWED_AGENT_TOOLS, f"Missing from ALLOWED_AGENT_TOOLS: {t_name}")
+                self.assertTrue(hasattr(reg, t_name), f"Missing method on ToolRegistry: {t_name}")
+
+            # 1. Line-ranged read_file + get_code_outline
+            py_src = (
+                "class Player:\n"
+                "    def __init__(self, hp):\n"
+                "        self.hp = hp\n"
+                "    def take_damage(self, dmg):\n"
+                "        self.hp -= dmg\n"
+                "        return self.hp\n"
+                "\n"
+                "def helper_fn(x):\n"
+                "    return x * 2\n"
+            )
+            reg.create_file("player.py", py_src)
+            r_slice = reg.read_file("player.py", start_line=4, end_line=6)
+            self.assertIn("4 |     def take_damage", r_slice)
+            self.assertIn("6 |         return self.hp", r_slice)
+            self.assertNotIn("1 | class Player:", r_slice)
+
+            outline = reg.get_code_outline()
+            self.assertIn("L1: class Player", outline)
+            self.assertIn("L4: def take_damage(self, dmg)", outline)
+            self.assertIn("L8: def helper_fn(x)", outline)
+
+            # 2. edit_file near-match hint on failure + fresh numbered preview on success
+            bad_edit = reg.edit_file("player.py", "def take_damage(self, dmg, extra):", "def take_damage(self, dmg):")
+            self.assertIn("En Yakın Satırlar", bad_edit)
+            self.assertIn("4 |     def take_damage", bad_edit)
+
+            ok_edit = reg.edit_file("player.py", "self.hp -= dmg", "self.hp = max(0, self.hp - dmg)")
+            self.assertIn("✓", ok_edit)
+            self.assertIn("[Güncel Satırlar", ok_edit)
+            self.assertIn("max(0, self.hp - dmg)", ok_edit)
+
+            # 3. multi_edit_file atomic rollback on failure + multi apply on success
+            with open(os.path.join(ws, "player.py"), encoding="utf-8") as pf:
+                before = pf.read()
+            fail_multi = reg.multi_edit_file("player.py", [
+                {"search_string": "return x * 2", "replace_string": "return x * 3"},
+                {"search_string": "NON_EXISTENT_LINE_XYZ", "replace_string": "ABC"},
+            ])
+            self.assertIn("atomik geri alma", fail_multi)
+            with open(os.path.join(ws, "player.py"), encoding="utf-8") as pf:
+                self.assertEqual(pf.read(), before)
+
+            ok_multi = reg.multi_edit_file("player.py", [
+                {"search_string": "self.hp = hp", "replace_string": "self.hp = int(hp)"},
+                {"search_string": "return x * 2", "replace_string": "return x * 3"},
+            ])
+            self.assertIn("2 adet cerrahi düzenleme", ok_multi)
+            with open(os.path.join(ws, "player.py"), encoding="utf-8") as pf:
+                after = pf.read()
+            self.assertIn("self.hp = int(hp)", after)
+            self.assertIn("return x * 3", after)
+
+            # 4. inspect_project_environment detects missing vs installed packages
+            reg.create_file("requirements.txt", "requests\nnonexistent_fake_pkg_99999\n")
+            env_rep = reg.inspect_project_environment()
+            self.assertIn("Python:", env_rep)
+            self.assertIn("nonexistent_fake_pkg_99999", env_rep)
+
+            # 5. run_runtime_smoke_test catches real runtime crash and passes clean script
+            reg.create_file("main.py", "def boom():\n    return 1 / 0\nboom()\n")
+            with patch.object(settings, "get", side_effect=lambda k, d=None: True if k == "agent_auto_execute" else d):
+                crash_rep = reg.run_runtime_smoke_test(timeout_sec=4)
+                self.assertIn("HATA TESPİT ETTİ", crash_rep)
+                self.assertIn("ZeroDivisionError", crash_rep)
+                self.assertIn("main.py:2", crash_rep)
+
+                reg.create_file("main.py", "print('smoke_ok_42')\n")
+                ok_rep = reg.run_runtime_smoke_test(timeout_sec=4)
+                self.assertIn("BAŞARILI", ok_rep)
+                self.assertIn("smoke_ok_42", ok_rep)
+
+                blocked_rep = reg.run_runtime_smoke_test(entry_command="rm -rf /", timeout_sec=3)
+                self.assertIn("Güvenlik Kalkanı", blocked_rep)
+
+            # 6. capture_preview_screenshot attaches image and detects black screen
+            black_png = os.path.join(ws, "black.png")
+            img = QImage(64, 64, QImage.Format.Format_RGB32)
+            img.fill(QColor(0, 0, 0))
+            img.save(black_png, "PNG")
+            reg_snap = ToolRegistry(workspace_dir=ws, screenshot_callback=lambda: black_png)
+            snap_rep = reg_snap.capture_preview_screenshot(note="3d check")
+            self.assertIn("Vision kanalına eklendi", snap_rep)
+            self.assertIn("SİYAH", snap_rep)
+            self.assertIn(black_png, reg_snap.pending_multimodal_files)
+
 
 if __name__ == "__main__":
     unittest.main()
