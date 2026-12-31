@@ -15,10 +15,17 @@ import subprocess
 import urllib.request
 import urllib.parse
 import glob
+from core.archive_utils import (
+    create_archive_from_paths,
+    extract_archive_into_dir,
+    inspect_binary_file,
+    is_binary_container_file,
+)
 from core.code_parser import HybridCodeParser
 from core.diagnostics import ProjectDiagnosticsEngine
 from core.env_utils import clean_subprocess_env
 from core.error_parser import UniversalErrorParser
+from core.i18n import i18n
 from core.settings_manager import settings
 
 _WALK_IGNORED_DIRS = frozenset({
@@ -1728,7 +1735,77 @@ class ToolRegistry:
             pass
 
         note_txt = f" ({note})" if note else ""
+        if i18n.current_lang == "en":
+            warn_en = blank_warning.replace(
+                "⚠️ GÖRSEL UYARI: Önizleme ekranının %", "⚠️ VISUAL WARNING: Preview screen is "
+            ).replace(
+                "'ü tamamen SİYAH görünüyor! Muhtemel kamera/ışık/render/başlatma veya boş canvas sorunu var — kodu inceleyip düzelt.",
+                "% pitch BLACK! Likely camera/lighting/render/startup or empty canvas bug — inspect and fix the code."
+            ).replace(
+                "'ü tek düz renk (boş sahne) görünüyor.", "% uniform flat color (likely empty scene)."
+            )
+            return f"📸 Live preview screenshot captured and attached to Vision input{note_txt}.\n{vis_info}{warn_en}"
         return (
             f"📸 Canlı Önizleme ekran görüntüsü yakalandı ve Vision kanalına eklendi{note_txt}.\n"
             f"{vis_info}{blank_warning}"
         )
+
+    def create_archive(self, output_path="project-release.zip", source_paths=None, archive_format="auto"):
+        """Proje veya seçili dosyaları zip, tar, tar.gz, tar.bz2, tar.xz veya 7z formatında paketler."""
+        is_en = (i18n.current_lang == "en")
+        full_out = self._resolve_path(output_path)
+        rel_sources = None
+        if isinstance(source_paths, list) and source_paths:
+            rel_sources = []
+            for p in source_paths:
+                resolved = self._resolve_path(p)
+                rel_sources.append(os.path.relpath(resolved, self.workspace_dir))
+        elif isinstance(source_paths, str) and source_paths.strip():
+            resolved = self._resolve_path(source_paths.strip())
+            rel_sources = [os.path.relpath(resolved, self.workspace_dir)]
+
+        try:
+            out_abs, count, sz = create_archive_from_paths(
+                full_out,
+                self.workspace_dir,
+                rel_sources=rel_sources,
+                archive_format=archive_format,
+            )
+            rel_out = os.path.relpath(out_abs, self.workspace_dir)
+            size_kb = round(sz / 1024, 1)
+            if is_en:
+                return f"✓ Archive created: {rel_out} ({count} files, {size_kb} KB)."
+            return f"✓ Arşiv paketi oluşturuldu: {rel_out} ({count} dosya, {size_kb} KB)."
+        except Exception as e:
+            return f"Error: {str(e)}" if is_en else f"Hata: {str(e)}"
+
+    def extract_archive(self, archive_path, dest_dir="."):
+        """Projedeki zip, tar, tar.gz, tar.bz2, tar.xz, rar, 7z veya gömülü arşivli .bin dosyasını güvenle çıkarır."""
+        is_en = (i18n.current_lang == "en")
+        full_arc = self._resolve_path(archive_path)
+        if not os.path.isfile(full_arc):
+            return f"Error: Archive '{archive_path}' not found." if is_en else f"Hata: '{archive_path}' arşivi bulunamadı."
+
+        full_dest = self._resolve_path(dest_dir or ".")
+        try:
+            extract_archive_into_dir(full_arc, full_dest, flatten_single_root=False)
+            rel_dest = os.path.relpath(full_dest, self.workspace_dir)
+            if is_en:
+                return f"✓ Archive '{os.path.basename(full_arc)}' extracted safely into '{rel_dest}'."
+            return f"✓ '{os.path.basename(full_arc)}' arşivi güvenle '{rel_dest}' dizinine çıkarıldı."
+        except Exception as e:
+            if is_binary_container_file(full_arc):
+                try:
+                    info = inspect_binary_file(full_arc)
+                    if is_en:
+                        return (
+                            f"ℹ️ '{info['name']}' is not an archive ({info['kind']}, {info['size_bytes']} bytes).\n"
+                            f"Hex preview:\n{info['hex_dump']}"
+                        )
+                    return (
+                        f"ℹ️ '{info['name']}' bir arşiv değil ({info['kind']}, {info['size_bytes']} bayt).\n"
+                        f"Hex önizleme:\n{info['hex_dump']}"
+                    )
+                except Exception:
+                    pass
+            return f"Error: {str(e)}" if is_en else f"Hata: {str(e)}"

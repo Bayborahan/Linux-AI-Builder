@@ -134,7 +134,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Depends: libstdc++6, libglib2.0-0, libgl1, libxkbcommon-x11-0, libxcb-cursor0, libegl1, libdbus-1-3, libfontconfig1, libnss3, libasound2
-          Recommends: xserver-xephyr, xvfb, ffmpeg
+          Recommends: xserver-xephyr, xvfb, ffmpeg, p7zip-full, unar
           Maintainer: Bayborahan
           Description: Local LLM-powered autonomous Native Linux IDE
            Linux AI Builder connects to local LLM servers (LM Studio, Ollama,

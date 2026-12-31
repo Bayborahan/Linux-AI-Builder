@@ -79,6 +79,7 @@ class EditorTabContainer(QWidget):
     file_saved_signal = pyqtSignal(str)
     inline_ai_prompt_submitted = pyqtSignal(str, str, str)
     open_folder_requested = pyqtSignal()
+    open_archive_requested = pyqtSignal()
     new_project_requested = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -473,9 +474,9 @@ class EditorTabContainer(QWidget):
 
         card = QWidget()
         card.setObjectName("editorWelcomeCard")
-        card.setMinimumWidth(460)
-        card.setMaximumWidth(560)
-        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        card.setMinimumWidth(520)
+        card.setMaximumWidth(640)
+        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         c_layout = QVBoxLayout(card)
         c_layout.setContentsMargins(32, 26, 32, 26)
         c_layout.setSpacing(12)
@@ -489,27 +490,28 @@ class EditorTabContainer(QWidget):
 
         self.lbl_welcome_title = QLabel("Linux AI Builder")
         self.lbl_welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_welcome_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_welcome_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_welcome_title.setStyleSheet("font-size: 19px; font-weight: bold; color: #38bdf8; background: transparent; border: none; padding: 2px 0;")
         c_layout.addWidget(self.lbl_welcome_title)
 
         self.lbl_welcome_sub = QLabel(i18n.t("welcome_subtitle"))
         self.lbl_welcome_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_welcome_sub.setWordWrap(True)
-        self.lbl_welcome_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_welcome_sub.setMinimumHeight(40)
+        self.lbl_welcome_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_welcome_sub.setStyleSheet("font-size: 12.5px; color: #94a3b8; background: transparent; border: none; padding: 4px 6px;")
         c_layout.addWidget(self.lbl_welcome_sub)
 
         c_layout.addSpacing(4)
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(12)
+        btn_row.setSpacing(10)
         btn_row.addStretch()
 
         self.btn_welcome_new = QPushButton(f" {i18n.t('welcome_btn_new_project')}")
         self.btn_welcome_new.setIcon(get_svg_icon("folder_new", color="#ffffff", size=14))
         self.btn_welcome_new.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_welcome_new.setMinimumHeight(36)
-        self.btn_welcome_new.setStyleSheet("QPushButton { background: #2563eb; color: #ffffff; border: none; border-radius: 7px; padding: 8px 18px; font-size: 12.5px; font-weight: bold; } QPushButton:hover { background: #1d4ed8; }")
+        self.btn_welcome_new.setStyleSheet("QPushButton { background: #2563eb; color: #ffffff; border: none; border-radius: 7px; padding: 8px 16px; font-size: 12.5px; font-weight: bold; } QPushButton:hover { background: #1d4ed8; }")
         self.btn_welcome_new.clicked.connect(self.new_project_requested.emit)
         btn_row.addWidget(self.btn_welcome_new)
 
@@ -517,18 +519,27 @@ class EditorTabContainer(QWidget):
         self.btn_welcome_open.setIcon(get_svg_icon("folder_open", color="#38bdf8", size=14))
         self.btn_welcome_open.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_welcome_open.setMinimumHeight(36)
-        self.btn_welcome_open.setStyleSheet("QPushButton { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 7px; padding: 8px 18px; font-size: 12.5px; font-weight: bold; } QPushButton:hover { background: rgba(56, 189, 248, 0.22); }")
+        self.btn_welcome_open.setStyleSheet("QPushButton { background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 7px; padding: 8px 16px; font-size: 12.5px; font-weight: bold; } QPushButton:hover { background: rgba(56, 189, 248, 0.22); }")
         self.btn_welcome_open.clicked.connect(self.open_folder_requested.emit)
         btn_row.addWidget(self.btn_welcome_open)
+
+        self.btn_welcome_archive = QPushButton(f" {i18n.t('welcome_btn_open_archive')}")
+        self.btn_welcome_archive.setIcon(get_svg_icon("archive_open", color="#a78bfa", size=14))
+        self.btn_welcome_archive.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_welcome_archive.setMinimumHeight(36)
+        self.btn_welcome_archive.setStyleSheet("QPushButton { background: rgba(167, 139, 250, 0.12); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.45); border-radius: 7px; padding: 8px 16px; font-size: 12.5px; font-weight: bold; } QPushButton:hover { background: rgba(167, 139, 250, 0.22); }")
+        self.btn_welcome_archive.clicked.connect(self.open_archive_requested.emit)
+        btn_row.addWidget(self.btn_welcome_archive)
 
         btn_row.addStretch()
         c_layout.addLayout(btn_row)
 
-        c_layout.addSpacing(6)
+        c_layout.addSpacing(8)
         self.lbl_welcome_shortcuts = QLabel()
         self.lbl_welcome_shortcuts.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_welcome_shortcuts.setWordWrap(True)
-        self.lbl_welcome_shortcuts.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.lbl_welcome_shortcuts.setWordWrap(False)
+        self.lbl_welcome_shortcuts.setMinimumHeight(46)
+        self.lbl_welcome_shortcuts.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.lbl_welcome_shortcuts.setStyleSheet("font-family: monospace; font-size: 11px; color: #71717a; background: transparent; border: none; padding: 4px 0;")
         c_layout.addWidget(self.lbl_welcome_shortcuts)
         self._update_welcome_shortcuts_text()
@@ -792,6 +803,8 @@ class EditorTabContainer(QWidget):
             self.lbl_welcome_sub.setText(i18n.t("welcome_subtitle"))
             self.btn_welcome_new.setText(f" {i18n.t('welcome_btn_new_project')}")
             self.btn_welcome_open.setText(f" {i18n.t('welcome_btn_open_folder')}")
+            if hasattr(self, "btn_welcome_archive"):
+                self.btn_welcome_archive.setText(f" {i18n.t('welcome_btn_open_archive')}")
             self._update_welcome_shortcuts_text()
 
     def _copy_code(self):

@@ -43,6 +43,8 @@ ALLOWED_AGENT_TOOLS = frozenset({
     "get_system_compilers",
     "inspect_project_environment",
     "run_runtime_smoke_test",
+    "create_archive",
+    "extract_archive",
     "git_operation",
     "execute_command",
     "install_package",
@@ -378,15 +380,23 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
             return i18n.t("agent_action_edit").replace("{fname}", fname), fpath
         elif tool_name == "multi_edit_file":
             n_edits = len(args.get("edits") or []) if isinstance(args.get("edits"), list) else 0
-            return f"✍️ {fname} ({n_edits} blok)" if fname else "✍️ Çoklu düzenleme", fpath
+            return i18n.t("agent_action_multi_edit").replace("{fname}", fname or "file").replace("{count}", str(n_edits)), fpath
         elif tool_name == "get_code_outline":
-            return f"🗺️ Sembol haritası: {fname}" if fname else "🗺️ Proje sembol haritası", fpath
+            if fname:
+                return i18n.t("agent_action_outline_file").replace("{fname}", fname), fpath
+            return i18n.t("agent_action_outline_proj"), ""
         elif tool_name == "capture_preview_screenshot":
-            return "📸 Canlı önizleme görüntüsü alınıyor", ""
+            return i18n.t("agent_action_screenshot"), ""
         elif tool_name == "inspect_project_environment":
-            return "🔎 Proje ortamı ve paketler inceleniyor", ""
+            return i18n.t("agent_action_env"), ""
         elif tool_name == "run_runtime_smoke_test":
-            return "🧪 Çalıştırma doğrulama testi (Smoke Test)", ""
+            return i18n.t("agent_action_smoke_test"), ""
+        elif tool_name == "create_archive":
+            out_name = os.path.basename(str(args.get("output_path", "archive.zip")))
+            return i18n.t("agent_action_create_archive").replace("{fname}", out_name), str(args.get("output_path", ""))
+        elif tool_name == "extract_archive":
+            arc_name = os.path.basename(str(args.get("archive_path", "archive")))
+            return i18n.t("agent_action_extract_archive").replace("{fname}", arc_name), str(args.get("archive_path", ""))
         elif tool_name == "read_file":
             return i18n.t("agent_action_read").replace("{fname}", fname), fpath
         elif tool_name == "delete_file":
@@ -1206,7 +1216,7 @@ All loaded project files are already shown above. Do NOT waste turns re-reading 
                     "initialize_project", "create_file", "edit_file", "multi_edit_file", "delete_file", "rename_file", "copy_file",
                     "download_google_font", "search_and_download_image", "search_and_download_sound",
                     "download_file_from_url", "add_cdn_library", "resolve_missing_assets_and_icons",
-                    "audit_workspace_files", "execute_command", "install_package"
+                    "audit_workspace_files", "execute_command", "install_package", "create_archive", "extract_archive"
                 ):
                     file_write_count += 1
                     if norm_target:

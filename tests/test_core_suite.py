@@ -1018,6 +1018,43 @@ class TestRegressionsV105(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(proj_tar, "main.py")))
             self.assertFalse(os.path.exists(os.path.join(proj_tar, "evil_link")))
 
+            # 3. .bin magic-byte inspection (ELF binary vs self-extracting .bin with embedded zip)
+            from core.archive_utils import detect_embedded_archive_in_bin, inspect_binary_file
+            elf_path = os.path.join(tmp, "firmware.bin")
+            with open(elf_path, "wb") as bf:
+                bf.write(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\x3e\x00" + b"HelloFirmware123" + b"\x00" * 32)
+            self.assertEqual(detect_embedded_archive_in_bin(elf_path), (None, -1))
+            elf_info = inspect_binary_file(elf_path)
+            self.assertIn("ELF", elf_info["kind"])
+            self.assertIn("x86_64", elf_info["kind"])
+            self.assertTrue(any("HelloFirmware" in s for s in elf_info["strings"]))
+
+            sfx_path = os.path.join(tmp, "installer.bin")
+            with open(zip_path, "rb") as zf_raw, open(sfx_path, "wb") as sfx:
+                sfx.write(b"#!/bin/sh\n# self-extracting stub\nexit 0\n")
+                sfx.write(zf_raw.read())
+            emb_kind, emb_off = detect_embedded_archive_in_bin(sfx_path)
+            self.assertEqual(emb_kind, "zip")
+            self.assertGreater(emb_off, 0)
+            proj_sfx = extract_archive_as_project(sfx_path, ws_base)
+            self.assertTrue(os.path.isfile(os.path.join(proj_sfx, "index.html")))
+
+            # 4. Agent tools create_archive & extract_archive + TR/EN i18n key parity
+            reg = ToolRegistry(workspace_dir=proj1)
+            res_tgz = reg.create_archive("release.tar.gz")
+            self.assertIn("release.tar.gz", res_tgz)
+            self.assertTrue(os.path.isfile(os.path.join(proj1, "release.tar.gz")))
+            res_ext = reg.extract_archive("release.tar.gz", "unpacked")
+            self.assertTrue(os.path.isfile(os.path.join(proj1, "unpacked", "index.html")))
+            self.assertIn("unpacked", res_ext)
+
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(base_dir, "lang", "tr.json"), encoding="utf-8") as f_tr:
+                tr_keys = set(json.load(f_tr).keys())
+            with open(os.path.join(base_dir, "lang", "en.json"), encoding="utf-8") as f_en:
+                en_keys = set(json.load(f_en).keys())
+            self.assertEqual(tr_keys, en_keys, f"i18n mismatch: TR-EN={tr_keys - en_keys}, EN-TR={en_keys - tr_keys}")
+
 
 if __name__ == "__main__":
     unittest.main()

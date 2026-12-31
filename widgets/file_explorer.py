@@ -4,7 +4,7 @@ import zipfile
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QTreeView, QMenu, QInputDialog, QMessageBox,
-    QFileDialog, QApplication, QSizePolicy
+    QFileDialog, QApplication, QSizePolicy, QDialog, QPlainTextEdit
 )
 from PyQt6.QtGui import QFileSystemModel
 from PyQt6.QtCore import Qt, QDir, pyqtSignal, QSize
@@ -12,9 +12,14 @@ from PyQt6.QtCore import Qt, QDir, pyqtSignal, QSize
 from ui.icons import get_svg_icon
 from core.archive_utils import (
     ARCHIVE_DIALOG_FILTER,
+    EXPORT_ARCHIVE_FILTER,
+    create_archive_from_paths,
+    detect_embedded_archive_in_bin,
     extract_archive_as_project,
     extract_archive_into_dir,
+    inspect_binary_file,
     is_archive_file,
+    is_binary_container_file,
     strip_archive_extension,
 )
 from core.i18n import i18n
@@ -186,13 +191,20 @@ class FileExplorerWidget(QWidget):
             if is_archive_file(path):
                 self._prompt_archive_action(path)
                 return
+            if is_binary_container_file(path):
+                emb_kind, _ = detect_embedded_archive_in_bin(path)
+                if emb_kind:
+                    self._prompt_archive_action(path, allow_bin_inspect=True)
+                else:
+                    self._show_binary_inspector(path)
+                return
             self.file_opened.emit(path)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 local = url.toLocalFile()
-                if local and (os.path.isdir(local) or is_archive_file(local)):
+                if local and (os.path.isdir(local) or is_archive_file(local) or is_binary_container_file(local)):
                     event.acceptProposedAction()
                     return
         super().dragEnterEvent(event)
@@ -209,6 +221,14 @@ class FileExplorerWidget(QWidget):
                     return
                 if os.path.isfile(local) and is_archive_file(local):
                     self.open_archive_as_project(local)
+                    event.acceptProposedAction()
+                    return
+                if os.path.isfile(local) and is_binary_container_file(local):
+                    emb_kind, _ = detect_embedded_archive_in_bin(local)
+                    if emb_kind:
+                        self.open_archive_as_project(local)
+                    else:
+                        self._show_binary_inspector(local)
                     event.acceptProposedAction()
                     return
         super().dropEvent(event)
@@ -235,10 +255,18 @@ class FileExplorerWidget(QWidget):
 
         act_archive_open = None
         act_archive_extract = None
+        act_bin_inspect = None
         if index.isValid():
             if os.path.isfile(target_path) and is_archive_file(target_path):
                 act_archive_open = menu.addAction(get_svg_icon("archive_open", color="#38bdf8"), i18n.t("ctx_archive_open_proj"))
                 act_archive_extract = menu.addAction(get_svg_icon("folder_open", color="#4ade80"), i18n.t("ctx_archive_extract_here"))
+                menu.addSeparator()
+            elif os.path.isfile(target_path) and is_binary_container_file(target_path):
+                emb_kind, _ = detect_embedded_archive_in_bin(target_path)
+                if emb_kind:
+                    act_archive_open = menu.addAction(get_svg_icon("archive_open", color="#38bdf8"), i18n.t("ctx_archive_open_proj"))
+                    act_archive_extract = menu.addAction(get_svg_icon("folder_open", color="#4ade80"), i18n.t("ctx_archive_extract_here"))
+                act_bin_inspect = menu.addAction(get_svg_icon("search", color="#c084fc"), i18n.t("ctx_inspect_binary"))
                 menu.addSeparator()
             act_rename = menu.addAction(get_svg_icon("edit", color="#e2e8f0"), i18n.t("ctx_rename"))
             act_copy_path = menu.addAction(get_svg_icon("copy", color="#e2e8f0"), i18n.t("ctx_copy_path"))
@@ -261,6 +289,8 @@ class FileExplorerWidget(QWidget):
             self.open_archive_as_project(target_path)
         elif act_archive_extract and chosen == act_archive_extract:
             self.extract_archive_here(target_path)
+        elif act_bin_inspect and chosen == act_bin_inspect:
+            self._show_binary_inspector(target_path)
         elif chosen == act_rename and index.isValid():
             self._rename_path(target_path)
         elif chosen == act_copy_path and index.isValid():
@@ -381,12 +411,15 @@ class FileExplorerWidget(QWidget):
             )
             return ""
 
-    def _prompt_archive_action(self, archive_path):
+    def _prompt_archive_action(self, archive_path, allow_bin_inspect=False):
         box = QMessageBox(self)
         box.setWindowTitle(i18n.t("dialog_archive_click_title"))
         box.setText(i18n.t("dialog_archive_click_msg").replace("{name}", os.path.basename(archive_path)))
         btn_open = box.addButton(f"📦 {i18n.t('dialog_archive_btn_open_proj')}", QMessageBox.ButtonRole.AcceptRole)
         btn_here = box.addButton(f"📂 {i18n.t('dialog_archive_btn_extract_here')}", QMessageBox.ButtonRole.ActionRole)
+        btn_hex = None
+        if allow_bin_inspect:
+            btn_hex = box.addButton(f"🔍 {i18n.t('ctx_inspect_binary')}", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         clicked = box.clickedButton()
@@ -394,6 +427,48 @@ class FileExplorerWidget(QWidget):
             self.open_archive_as_project(archive_path)
         elif clicked == btn_here:
             self.extract_archive_here(archive_path)
+        elif btn_hex and clicked == btn_hex:
+            self._show_binary_inspector(archive_path)
+
+    def _show_binary_inspector(self, bin_path):
+        try:
+            info = inspect_binary_file(bin_path)
+        except Exception as e:
+            QMessageBox.warning(self, i18n.t("dialog_bin_title"), str(e))
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"{i18n.t('dialog_bin_title')} — {info['name']}")
+        dlg.resize(680, 460)
+        vlay = QVBoxLayout(dlg)
+        vlay.setContentsMargins(14, 12, 14, 12)
+        vlay.setSpacing(8)
+
+        lbl_info = QLabel(
+            i18n.t("dialog_bin_info")
+            .replace("{kind}", info["kind"])
+            .replace("{size}", f"{info['size_bytes']:,}")
+        )
+        lbl_info.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 12px;")
+        vlay.addWidget(lbl_info)
+
+        lbl_hex = QLabel(i18n.t("dialog_bin_hex"))
+        lbl_hex.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        vlay.addWidget(lbl_hex)
+
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        body = info["hex_dump"]
+        if info["strings"]:
+            body += f"\n\n--- {i18n.t('dialog_bin_strings')} ---\n" + "\n".join(info["strings"])
+        txt.setPlainText(body)
+        txt.setStyleSheet("font-family: 'DejaVu Sans Mono', monospace; font-size: 11px;")
+        vlay.addWidget(txt, 1)
+
+        btn_close = QPushButton(i18n.t("dialog_bin_close"))
+        btn_close.clicked.connect(dlg.accept)
+        vlay.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
 
     def new_project(self):
         folder = QFileDialog.getExistingDirectory(self, i18n.t("dialog_new_proj_dir"), self.current_project_dir or QDir.homePath())
@@ -429,20 +504,32 @@ class FileExplorerWidget(QWidget):
         if not self.current_project_dir:
             return
         name = os.path.basename(self.current_project_dir)
-        save_p, _ = QFileDialog.getSaveFileName(self, i18n.t("dialog_zip_title"), f"{name}.zip", "ZIP (*.zip)")
+        save_p, sel_filter = QFileDialog.getSaveFileName(
+            self,
+            i18n.t("dialog_zip_title"),
+            f"{name}.zip",
+            EXPORT_ARCHIVE_FILTER,
+        )
         if save_p:
-            save_real = os.path.realpath(save_p)
-            skip_dirs = {"venv", ".venv", "env", ".git", "__pycache__", "node_modules", ".snapshots", "target", "dist", "build"}
+            # Seçilen filtreye göre uzantı eksikse otomatik tamamla
+            ext_map = {
+                "*.tar.gz": ".tar.gz",
+                "*.tar.xz": ".tar.xz",
+                "*.tar.bz2": ".tar.bz2",
+                "*.7z": ".7z",
+                "*.tar": ".tar",
+                "*.zip": ".zip",
+            }
+            if not any(save_p.lower().endswith(e) for e in (".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".7z", ".tar")):
+                chosen_ext = ".zip"
+                for pat, ext in ext_map.items():
+                    if pat in (sel_filter or ""):
+                        chosen_ext = ext
+                        break
+                save_p += chosen_ext
             try:
-                with zipfile.ZipFile(save_p, 'w', zipfile.ZIP_DEFLATED) as z:
-                    for root, dirs, files in os.walk(self.current_project_dir):
-                        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
-                        for f in sorted(files):
-                            fp = os.path.join(root, f)
-                            if os.path.realpath(fp) == save_real:
-                                continue
-                            z.write(fp, os.path.relpath(fp, self.current_project_dir))
-                msg = i18n.t("dialog_zip_msg").replace("{path}", save_p)
+                out_abs, _, _ = create_archive_from_paths(save_p, self.current_project_dir)
+                msg = i18n.t("dialog_zip_msg").replace("{path}", out_abs)
                 QMessageBox.information(self, i18n.t("dialog_zip_title"), msg)
-            except OSError as e:
+            except Exception as e:
                 QMessageBox.warning(self, i18n.t("dialog_zip_title"), str(e))

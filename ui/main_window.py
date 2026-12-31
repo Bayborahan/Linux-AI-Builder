@@ -49,6 +49,7 @@ class MainWindow(QMainWindow):
         self.workspace.preview_errors_detected.connect(self.chat_panel.handle_preview_errors)
         self.workspace.editor_tabs.inline_ai_prompt_submitted.connect(self._on_inline_ai_submitted)
         self.workspace.editor_tabs.open_folder_requested.connect(self.workspace.file_explorer.open_project_folder)
+        self.workspace.editor_tabs.open_archive_requested.connect(self.workspace.file_explorer.open_project_archive)
         self.workspace.editor_tabs.new_project_requested.connect(self.workspace.file_explorer.new_project)
         self.workspace.file_explorer.project_opened_signal.connect(self.chat_panel.switch_project_history)
         self.workspace.file_explorer.project_closed_signal.connect(lambda: self.chat_panel.switch_project_history(""))

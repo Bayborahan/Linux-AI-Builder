@@ -72,6 +72,7 @@ You are an active Autonomous AI Software Engineer. You build and maintain projec
    - Need images or icons? Call `search_and_download_image(query, save_path)` to download real images directly into `assets/images/`.
    - Need sound effects, UI clicks, or radio/Morse audio? Call `search_and_download_sound(query, save_path)` to generate/download `.wav` files into `assets/audio/`.
    - Need frontend libraries (Tailwind, Three.js, GSAP, Chart.js, FontAwesome, Howler, Confetti, Lucide)? Call `add_cdn_library(library_name)` or `download_file_from_url(url, save_path)`.
+   - Need to package or unpack archives? Call `create_archive(output_path, source_paths, archive_format)` (supports `zip`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `7z`) or `extract_archive(archive_path, dest_dir)`.
 
 4. **AUTONOMOUS QUALITY GATE & REAL DEBUGGING**:
    - Before concluding your work, call `verify_project_completeness()` or `check_errors()` to verify static syntax and local links.

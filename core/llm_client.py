@@ -435,6 +435,41 @@ AGENT_TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "create_archive",
+            "description": "Packages the project (or selected files/folders) into a compressed archive (.zip, .tar, .tar.gz, .tar.bz2, .tar.xz, or .7z), automatically excluding venv, node_modules, .git, and cache folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "output_path": {"type": "string", "description": "Relative output archive path (e.g. 'dist/app-release.tar.gz', 'backup.zip', 'game.7z')"},
+                    "source_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of relative files/folders to include; omit to package the whole project"
+                    },
+                    "archive_format": {"type": "string", "enum": ["auto", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "7z"]}
+                },
+                "required": ["output_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_archive",
+            "description": "Safely extracts a compressed archive (.zip, .tar, .tar.gz, .tgz, .tar.bz2, .tar.xz, .rar, .7z, or self-extracting .bin) into a target folder inside the workspace with Zip-Slip protection.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "archive_path": {"type": "string", "description": "Relative path of the archive file in the workspace"},
+                    "dest_dir": {"type": "string", "description": "Target relative directory (default: '.')"}
+                },
+                "required": ["archive_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_system_compilers",
             "description": "Lists installed system compilers (gcc, python3, rustc, arduino-cli, pio, ffmpeg) and connected USB/Serial hardware ports.",
             "parameters": {"type": "object", "properties": {}}
